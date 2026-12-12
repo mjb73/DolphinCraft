@@ -1148,6 +1148,84 @@ pub fn run() -> i32 {
         })(),
     );
 
+    // ---- Ctrl + wheel on the picture wall --------------------------------
+    // The wheel used to step the list ladder whatever view was up, so with the
+    // wall on screen nothing moved (the report: "in pictures view this is not
+    // working"). One frame with the pointer inside the view and a Ctrl+wheel on
+    // it has to move the wall's own memory and leave both ladders alone.
+    r.check(
+        "Ctrl + wheel zooms the picture wall, not the hidden list view",
+        (|| -> Result<String, String> {
+            use crate::search::ThumbCache;
+            use crate::state::{Clipboard, Pane, Request};
+            let root = base.join("wallwheel");
+            for i in 0..6 {
+                write(&root.join(format!("w{i}.png")), b"picture bytes")?;
+            }
+            let mut pane = Pane::new(77, root);
+            if !pane.pictures {
+                return Err("the wall did not open on a folder of pictures".into());
+            }
+            pane.thumb_px = 200.0;
+            let ladders = (pane.zoom, pane.zoom_plain);
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+            let mut moved = false;
+            for _ in 0..3 {
+                let mut events: Vec<egui::Event> = Vec::new();
+                if !moved {
+                    events.push(egui::Event::PointerMoved(egui::pos2(450.0, 300.0)));
+                    moved = true;
+                }
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 80.0),
+                    modifiers: egui::Modifiers::CTRL,
+                });
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.0),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let mut thumbs = ThumbCache::new();
+                            let clip = Clipboard::new();
+                            let mut reqs: Vec<Request> = Vec::new();
+                            let mut folderinfo = crate::folderstat::FolderInfo::new();
+                            let mut vctx = crate::views::ViewCtx {
+                                thumbs: &mut thumbs,
+                                folderinfo: &mut folderinfo,
+                                folder_info: true,
+                                clipboard: &clip,
+                                reqs: &mut reqs,
+                                split: false,
+                                active: true,
+                                show_location_bar: false,
+                                other_dir: None,
+                                new_docs: Vec::new(),
+                                pick: false,
+                            };
+                            pane.ui(ui, &mut vctx);
+                        });
+                });
+            }
+            if pane.thumb_px <= 200.0 {
+                return Err(format!("the wall stayed at {:.0} px", pane.thumb_px));
+            }
+            if (pane.zoom, pane.zoom_plain) != ladders {
+                return Err("the hidden list ladders moved instead".into());
+            }
+            Ok(format!(
+                "the wall went 200 → {:.0} px, both ladders untouched",
+                pane.thumb_px
+            ))
+        })(),
+    );
+
     // ---- the view that suits what the folder holds ----------------------
     r.check(
         "opening a folder picks the view its contents suit, and keeps the zoom memories",

@@ -2261,7 +2261,7 @@
     {
       "name": "a zoom memory for each of the four views",
       "group": "view",
-      "value": "icons zoom[0], compact zoom[1], details zoom[2] on the 0-25 ladder, and the picture view's thumbnail height in thumb_px (50-400 px) - four independent values, written as they change by App::sync_zoom_config and restored by pane_from_config. The zoom keys, the -/+ buttons and Reset Zoom (Ctrl+0) act on the view on show only (Pane::view_zoom_by / view_zoom_reset), and choosing a list view leaves the picture view",
+      "value": "icons zoom[0], compact zoom[1], details zoom[2] on the 0-25 ladder, and the picture view's thumbnail height in thumb_px (50-400 px) - four independent values, written as they change by App::sync_zoom_config and restored by pane_from_config. The zoom keys, Ctrl+wheel, the -/+ buttons and Reset Zoom (Ctrl+0) act on the view on show only (Pane::wheel_zoom_ui -> view_zoom_by / view_zoom_reset), and choosing a list view leaves the picture view",
       "source": "asked for by the person: a different memory per view type, persistent across sessions. Found by driving the window and reading config.json: the view buttons overwrote the pane's array with the saved one, the picture view stayed up when a list view was chosen, and the zoom keys resized the hidden list ladder instead of the wall"
     },
     {

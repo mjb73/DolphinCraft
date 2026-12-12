@@ -567,6 +567,13 @@ impl Pane {
     /// `slotDecreaseZoom`, i.e. `setZoomLevel(level ± 1)` — the very same step
     /// the status bar's + and − buttons take.
     ///
+    /// **It steps the view on show, not the icon ladder.** It used to call
+    /// `zoom_by`/`zoom_level` directly, which are the list views' own pair — so
+    /// with the picture wall up the wheel moved the hidden icons ladder and the
+    /// wall never changed, while the +/− buttons (which go through
+    /// `view_zoom_by`) worked. Both now take the same route, so the wheel is one
+    /// more input into the same four memories.
+    ///
     /// Returns true when the zoom level actually changed.
     fn wheel_zoom_ui(&mut self, ui: &egui::Ui) -> bool {
         let area = ui.available_rect_before_wrap();
@@ -602,9 +609,11 @@ impl Pane {
         if steps == 0 {
             return false;
         }
-        let before = self.zoom_level();
-        self.zoom_by(steps);
-        self.zoom_level() != before
+        let before = self.view_zoom_px();
+        self.view_zoom_by(steps);
+        // The wall is measured in pixels and the lists in ladder steps; the
+        // comparison is the drawn size, so it answers for all four views.
+        (self.view_zoom_px() - before).abs() > 0.01
     }
 
     // -----------------------------------------------------------------------

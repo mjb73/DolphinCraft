@@ -329,6 +329,20 @@ one click on `+` → 240 px. `--selftest` also covers the arithmetic without a
 window: "Ctrl + one wheel notch is exactly one zoom step" and "wheel zoom stops
 at the smallest and biggest icon size".
 
+**The wall takes the same step** (reported by the person: *"in the icon view the
+control and mouse scroll wheel adjusts the magnification level but in pictures
+view this is not working"*). `Pane::wheel_zoom_ui` used to call `zoom_by` /
+`zoom_level`, which are the **list views'** pair, so with the picture wall up the
+wheel moved the hidden icons ladder and the wall never changed — while the `+` /
+`−` buttons, which go through `Pane::view_zoom_by`, worked. Both now take the view
+on show: the wheel compares `view_zoom_px()` before and after and steps through
+`view_zoom_by`, one wall step being 25 px between 50 and 400. Driven live under
+Xvfb: 200 px → three Ctrl notches → 350 px, two notches back → 250 px, and the
+details view still steps its own ladder while `thumb_px` stays put.
+`--selftest` holds it: "Ctrl + wheel zooms the picture wall, not the hidden list
+view" (a real frame, a real Ctrl+wheel event, and both ladders asserted
+unchanged).
+
 Known difference: the original stores the zoom per folder (`ViewProperties` for
 the current URL, and `setZoomLevel` writes −1 when the size equals the default),
 while this rebuild keeps one remembered size per view mode for the whole

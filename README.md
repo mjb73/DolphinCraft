@@ -100,7 +100,9 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
   photographs, and the wall's thumbnail height (50–400 px) is a memory of its
   own, apart from the icon ladder. All four are written to the settings as you
   change them, so the next session opens with each view at the size you left it.
-  The zoom keys and the −/+ buttons act on the view on show, and *View → Reset
+  The zoom keys, the −/+ buttons and **Ctrl+wheel** all act on the view on show —
+  the wheel steps the picture wall's own 25 px size as readily as an icon ladder —
+  and *View → Reset
   Zoom* (Ctrl+0) resets only that one.
 - **The view follows what the folder holds** (`View From Contents`, on by default).
   Opening an address counts what is in it: more folders than other files draws the
