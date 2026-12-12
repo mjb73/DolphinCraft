@@ -343,6 +343,22 @@ pub struct RenameState {
     pub focus: bool,
 }
 
+/// Added feature, asked for: an item being carried onto a folder in the same
+/// view. A press that passes `dragout::far_enough` starts it; letting go over a
+/// folder row moves the items there (Ctrl copies), and carrying the pointer out
+/// of the window hands the drag to another program exactly as before.
+#[derive(Clone, Debug)]
+pub struct DragPickup {
+    /// The row the press began on, for tracing only.
+    pub from: usize,
+    /// The items carried: the marked ones, or just this row's.
+    pub paths: Vec<PathBuf>,
+    /// The first item's kind, for the little icon that follows the pointer.
+    pub kind: crate::fsutil::Kind,
+    /// The folder row under the pointer, when it is one that can take them.
+    pub over: Option<usize>,
+}
+
 pub enum Request {
     Navigate(PathBuf),
     NavigateOther(PathBuf),
@@ -410,9 +426,24 @@ pub enum Request {
     /// Added feature, asked for this round: *Resize Image…* — scale these
     /// pictures to a size given in megapixels, keeping each one's shape.
     Resize(Vec<PathBuf>),
+    /// Added feature, asked for: *Join Images* — put these pictures together as
+    /// one new picture beside the first, in the order the rows are shown, either
+    /// side by side (H) or one above the other (V).
+    JoinImages(Vec<PathBuf>, crate::imagejoin::Direction),
+    /// Added feature, asked for: *Convert to MP3…* — encode these audio files
+    /// as MP3 beside themselves, at the bitrate the window asks for.
+    ConvertToMp3(Vec<PathBuf>),
     /// Added feature, asked for: hand these files to another program as a drag
     /// the person is making — the window follows the pointer until they let go.
     DragOut(Vec<PathBuf>),
+    /// Added feature, asked for: an item dragged out of the list and let go over
+    /// a folder in the same view. `copy` is true while Ctrl was held; the
+    /// ordinary gesture moves the items, as the original does.
+    DropInto {
+        paths: Vec<PathBuf>,
+        dest: PathBuf,
+        copy: bool,
+    },
     /// Added feature: *Find in Files* — read every text file below this folder
     /// and count the phrase, with the line it was written on.
     FindInFiles {
@@ -581,6 +612,13 @@ pub struct Pane {
     /// Ctrl+wheel delta gathered so far, in Qt's 1/8-degree wheel units, kept
     /// between frames so a slow glide still reaches a full step.
     pub wheel_acc: f32,
+    /// Added feature, asked for: the item being dragged onto a folder in this
+    /// view, if any. See `DragPickup`.
+    pub drag: Option<DragPickup>,
+    /// The geometry of the rows the view drew on its last frame (row index and
+    /// rect), rebuilt by every view. The drop names the folder under the
+    /// pointer from this, because a row cannot see the other rows' rects.
+    pub row_hits: Vec<(usize, egui::Rect)>,
 }
 
 impl Pane {
@@ -640,6 +678,8 @@ impl Pane {
             loading: false,
             selected_size: None,
             wheel_acc: 0.0,
+            drag: None,
+            row_hits: Vec::new(),
         };
         pane.load(path);
         pane
@@ -661,20 +701,22 @@ impl Pane {
         if self.is_trash() {
             return vec![("Trash".to_string(), PathBuf::from(TRASH_URI))];
         }
-        let mut out = Vec::new();
-        let mut acc = PathBuf::from("/");
-        out.push(("root".to_string(), acc.clone()));
-        for comp in self.path.components() {
-            use std::path::Component;
-            if let Component::Normal(part) = comp {
-                acc = acc.join(part);
-                out.push((part.to_string_lossy().to_string(), acc.clone()));
-            }
-        }
-        if out.len() > 1 {
-            out.remove(0);
-            out.insert(0, ("/".to_string(), PathBuf::from("/")));
-        }
+        // The path's own ancestors, outermost first, so the crumbs say what the
+        // folder really is: a drive root on Windows, `/` on Linux, and no
+        // hand-built `PathBuf::from("/")` that would produce `\Users\me` there.
+        let mut out: Vec<(String, PathBuf)> = self
+            .path
+            .ancestors()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| p.to_string_lossy().to_string());
+                (name, p.to_path_buf())
+            })
+            .collect();
+        out.reverse();
         out
     }
 
@@ -690,6 +732,8 @@ impl Pane {
         // next one: the switch belongs to what is on screen.
         self.gallery_below = false;
         self.error = None;
+        // A drag in flight belongs to the folder that was on screen.
+        self.drag = None;
         self.reload();
     }
 

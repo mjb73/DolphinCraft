@@ -253,6 +253,12 @@
       "source": "freedesktop trash spec used by dolphin"
     },
     {
+      "name": "where Empty Trash is offered",
+      "group": "files",
+      "value": "Trash view: item menu and the view's own empty space; disabled while the Trash is empty",
+      "source": "FUN_0018db20 adds \"@action:inmenu\" \"Empty Trash\" at 0x8e6cf, setEnabled with the negation of the emptiness test at FUN_001a3750; the rebuild also offers it on the Places panel's Trash row"
+    },
+    {
       "name": "question before a delete",
       "group": "files",
       "value": "three switches, read at delete time by KIO",
@@ -1635,6 +1641,12 @@
       "source": "sidebar capture rea/orig-default.png: Places, Remote, Recent, Devices"
     },
     {
+      "name": "places panel fold groups",
+      "group": "recent",
+      "value": "every group heading in the panel folds (chevron + name + row count): the two halves of Shortcuts — Standard and Custom — indented 10 px under it, then Network, Recent Files, Recent Locations, Devices and Added tools; each fold is a config flag (standard_expanded, custom_expanded, network_expanded, recent_files_expanded, recent_locations_expanded, devices_expanded, tools_expanded)",
+      "source": "this build: App::places_panel, group_header_at / recent_group_header; Devices was a bare section_header label before the person asked for it to fold"
+    },
+    {
       "name": "recent row, original",
       "group": "recent",
       "value": "Recent Files",
@@ -2030,6 +2042,38 @@
       "source": "added: SUPPORTED in imageresize.rs (GIF, SVG, ICO, HEIC and AVIF are refused with a sentence)"
     },
     {
+      "name": "join, fewest pictures",
+      "group": "imagejoin",
+      "value": 2,
+      "unit": "pictures",
+      "source": "added: MIN_PICTURES in imagejoin.rs (one picture has nothing to be joined to)"
+    },
+    {
+      "name": "join direction and order",
+      "group": "imagejoin",
+      "value": "two rows: (H) horizontal, the widths added left to right; (V) vertical, the heights added top to bottom. Both in the order the selection's rows are drawn (the marks are a BTreeSet of row indices)",
+      "source": "asked for by the person: \"join them together horizontally\"; the pane's selected_paths answers in view order, never re-sorted"
+    },
+    {
+      "name": "join canvas",
+      "group": "imagejoin",
+      "value": "(H) every picture is scaled so its height is the tallest picture's height, (V) so its width is the widest picture's width, the other side following the picture's own aspect ratio; the canvas is then the scaled widths (or heights) added up by the common other side, each picture centred across the join, the leftover room filled white (255,255,255,255)",
+      "source": "asked for by the person: \"adjust the images so that the height matches the tallest image whilst preserving the aspect ratio before joining\"; imagejoin::plan / join, resampled with Catmull-Rom"
+    },
+    {
+      "name": "joined copy name",
+      "group": "imagejoin",
+      "value": "(H) <first stem>-joined.<first extension>, (V) <first stem>-joined-v.<first extension>, beside the first picture; each steps aside to \"<stem>-joined (1).<ext>\" / \"<stem>-joined-v (1).<ext>\"",
+      "source": "added: imagejoin::output_path, reusing imageresize::step_aside and imageresize::write_picture"
+    },
+    {
+      "name": "join size ceiling",
+      "group": "imagejoin",
+      "value": 200,
+      "unit": "MP",
+      "source": "added: the same MAX_MP imageresize.rs refuses a resize past; a bigger canvas would fail on memory rather than be joined"
+    },
+    {
       "name": "drag threshold",
       "group": "drag",
       "value": 8,
@@ -2085,9 +2129,43 @@
       "source": "added: VIDEO_EXT in fsutil.rs, the same list kind_for reads for Kind::Video"
     },
     {
+      "name": "SVG preview edge",
+      "group": "svg",
+      "value": 1024,
+      "unit": "pixels",
+      "source": "added: SVG_EDGE in fsutil.rs (the longest edge an SVG is rasterised to when the caller gives no size)"
+    },
+    {
+      "name": "SVG viewer edge",
+      "group": "svg",
+      "value": 2048,
+      "unit": "pixels",
+      "source": "added: SVG_VIEWER_EDGE in gallery.rs (below BIG_MAX_EDGE: a 24 px icon rendered at 4096 is 64 MB of texture)"
+    },
+    {
+      "name": "SVG rasteriser",
+      "group": "svg",
+      "value": "resvg + usvg, pure Rust, features text / svgz / system-fonts",
+      "source": "added: resvg 0.51 in Cargo.toml (the image crate has no SVG decoder; librsvg would be a system library to install)"
+    },
+    {
+      "name": "SVG size ceiling",
+      "group": "svg",
+      "value": 8,
+      "unit": "MiB",
+      "source": "added: SVG_MAX_BYTES in fsutil.rs (a bigger SVG keeps its kind icon rather than being read whole)"
+    },
+    {
+      "name": "SVG preview formats",
+      "group": "svg",
+      "value": 2,
+      "unit": "extensions",
+      "source": "added: svg and svgz in fsutil.rs kind_for's image list, the same list has_preview() follows"
+    },
+    {
       "name": "added tools group, folded",
       "group": "added",
-      "value": "7 rows: Duplicates, Find in Files, Bulk Rename, Quick Look, Disk Space, Compress, Resize Image; folded on a fresh profile, the heading counts its own rows",
+      "value": "10 rows: Duplicates, Find in Files, Bulk Rename, Quick Look, Disk Space, Compress, Resize Image, Join Images (H), Join Images (V), Convert to MP3; folded on a fresh profile, the heading counts its own rows",
       "source": "own design; the original has no such group (the rows are this build's added tools)"
     },
     {
@@ -2242,6 +2320,12 @@
       "source": "this build: main.rs window_fits / fit_window_to_monitor / FIT_FRAMES. egui-winit reports outer_rect in screen coordinates but monitor_size as a size without origin, so the old 'far edge <= monitor.x' test read a window at x = 1921 on a 2409-wide second screen as off-screen"
     },
     {
+      "name": "the window's own pointer",
+      "group": "window",
+      "value": "the theme cursor is loaded once, on the first frame the pointer is over the window; before that the window had no cursor of its own and inherited the root window's 16 px core arrow",
+      "source": "this build: main.rs App::cursor_setup. winit 0.30.13 x11/window.rs set_cursor skips the load when the icon equals the one it already holds (Named(Default)), so the arrow was never handed to the server"
+    },
+    {
       "name": "update check",
       "group": "update",
       "value": "manual only: the menu's *Check for Updates...* row asks api.github.com for mjb73/DolphinCraft's latest release on a worker thread, and offers it when its version is numerically newer",
@@ -2318,6 +2402,24 @@
       "group": "portal",
       "value": "no paths is response 1 (cancelled) whatever ended the dialog; paths are response 0 with {\"uris\": as}",
       "source": "this build: the backend's wait_for; proved in a private session for open, save and cancel"
+    },
+    {
+      "name": "folder face label",
+      "group": "icon view",
+      "value": "the size, file count and sub-folder count are written on the folder's front face; the face is inset 5% of the icon width each side, 22% of its height from the top and 8% from the bottom (57.6 x 44.8 px at a 64 px icon)",
+      "source": "this build: theme::folder_face, shared with draw_folder"
+    },
+    {
+      "name": "folder face type size",
+      "group": "icon view",
+      "value": "proportional to the tile: 12.5% of the icon height (8 px at a 64 px icon, 32 px at 256 px), monospace (JetBrains Mono first in the stack), pitch 1.34 x px; writing rect inset 8% of the face's width and height; left justified; under 6 px the folder carries no label; a line wider than the writing rect elides rather than shrinking",
+      "source": "this build: theme::FOLDER_FACE_RATIO / draw_folder_face; --selftest proves the size is 4x at a 4x tile, that the block fits the 64 px face, and that a 16 px tile gets no label"
+    },
+    {
+      "name": "folder contents count",
+      "group": "icon view",
+      "value": "recursive bytes, files and sub-folders; links not followed; unreadable entries add nothing; kept for the session and rescanned when the folder's mtime (ns) moves",
+      "source": "this build: folderstat::scan / FolderInfo; --selftest proves the invalidation with a file added mid-run"
     }
   ]
 }

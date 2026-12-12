@@ -18,40 +18,60 @@ use crate::fsutil::{self, Entry};
 struct ThumbJob {
     path: PathBuf,
     size: u32,
+    /// The contents this job is for (see `thumb_stamp`). A result that comes
+    /// back after the file behind the path has changed is dropped instead of
+    /// becoming the new picture's preview.
+    stamp: Option<Stamp>,
 }
 
 struct ThumbResult {
     path: PathBuf,
     size: u32,
+    stamp: Option<Stamp>,
     image: Option<(usize, usize, Vec<u8>)>,
 }
 
-/// Where finished previews are kept between runs, mirroring the original's
-/// `~/.cache/thumbnails` so a folder of photos is instant the second time it is
-/// opened and a larger zoom step only decodes what it has not seen before.
-fn thumb_cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    let dir = base.join("file-craft").join("thumbs");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir)
-}
+/// What a path holds right now: modification time in nanoseconds since the
+/// epoch and the byte length. A preview belongs to the *picture*, not to the
+/// name it was found under, so this is the identity the in-memory cache checks
+/// every time it is asked. Without it a path whose contents changed underneath
+/// the cache kept answering with the old picture — deleting `a.png` and renaming
+/// `b.png` to `a.png` showed the deleted file, as if the rename had done nothing.
+type Stamp = (u64, u64);
 
-/// A name for one (file, version, size) preview. The modification time is part
-/// of it, so an edited picture never shows its old preview.
-fn thumb_cache_key(path: &Path, size: u32) -> Option<String> {
-    use sha2::{Digest, Sha256};
+fn thumb_stamp(path: &Path) -> Option<Stamp> {
     let md = std::fs::metadata(path).ok()?;
     let mtime = md
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
-        .as_secs();
+        .as_nanos();
+    Some((u64::try_from(mtime).unwrap_or(u64::MAX), md.len()))
+}
+
+/// Where finished previews are kept between runs, mirroring the original's
+/// `~/.cache/thumbnails` so a folder of photos is instant the second time it is
+/// opened and a larger zoom step only decodes what it has not seen before.
+fn thumb_cache_dir() -> Option<PathBuf> {
+    let base = crate::platform::cache_home()?;
+    let dir = base.join("file-craft").join("thumbs");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// A name for one (file, version, size) preview. The file's own identity is
+/// part of it, so an edited or replaced picture never shows its old preview —
+/// and the identity is the full `Stamp` (mtime in nanoseconds, plus the byte
+/// length), because a whole second of resolution let a rename that landed in
+/// the same second as the deleted file's last write find the old PNG again.
+fn thumb_cache_key(path: &Path, stamp: Option<Stamp>, size: u32) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let (mtime, len) = stamp?;
     let mut h = Sha256::new();
     h.update(path.as_os_str().as_encoded_bytes());
     h.update(mtime.to_le_bytes());
+    h.update(len.to_le_bytes());
     h.update(size.to_le_bytes());
     let digest = h.finalize();
     let mut out = String::with_capacity(48);
@@ -96,6 +116,10 @@ struct ThumbEntry {
     /// Byte size of the file, read once. `[PreviewSettings] MaximumSize` decides
     /// from it whether a preview may be made at all.
     bytes: Option<u64>,
+    /// The contents `texture` was made from. A different stamp means the path
+    /// now names another picture and everything held here belongs to the old
+    /// one, so it is thrown away and asked for again.
+    stamp: Option<Stamp>,
 }
 
 pub struct ThumbCache {
@@ -104,7 +128,7 @@ pub struct ThumbCache {
     /// view needs it *before* it draws anything, so that a tall picture can be
     /// given a tall cell instead of a square one; decoding the whole picture to
     /// learn its shape would stall the first frame of a photo folder.
-    sizes: HashMap<PathBuf, Option<(u32, u32)>>,
+    sizes: HashMap<PathBuf, (Option<Stamp>, Option<(u32, u32)>)>,
     queue: Arc<Mutex<VecDeque<ThumbJob>>>,
     rx: Receiver<ThumbResult>,
     requested: usize,
@@ -148,6 +172,13 @@ pub fn probe_image_size(path: &Path) -> Option<(u32, u32)> {
     let n = f.read(&mut head).ok()?;
     if n < 10 {
         return None;
+    }
+    // SVG: no header magic to sniff — the name says it, and the root tag
+    // carries the width and height (or a viewBox) to lay the tile out by.
+    if crate::fsutil::is_svg_path(path) {
+        if let Some(wh) = crate::fsutil::svg_dimensions(path) {
+            return Some(wh);
+        }
     }
     // PNG: 8-byte signature, then a chunk list. IHDR is meant to come first,
     // but a picture that carries a prompt can have its text chunk written
@@ -276,7 +307,7 @@ impl ThumbCache {
                     std::thread::sleep(std::time::Duration::from_millis(60));
                     continue;
                 };
-                let key = thumb_cache_key(&job.path, job.size);
+                let key = thumb_cache_key(&job.path, job.stamp, job.size);
                 let cache_file = match (&cache_dir, &key) {
                     (Some(dir), Some(key)) => Some(dir.join(format!("{key}.png"))),
                     _ => None,
@@ -297,8 +328,8 @@ impl ThumbCache {
                     // program the machine already has for video. Both are asked
                     // by content: the decoder sniffs the header, and a video
                     // renamed `.jpg` still gets its frame.
-                    let frame =
-                        crate::fsutil::decode_picture(&job.path).or_else(|| {
+                    let frame = crate::fsutil::decode_picture_at(&job.path, job.size.max(64))
+                        .or_else(|| {
                             if crate::fsutil::is_video_path(&job.path)
                                 || crate::fsutil::looks_like_video(&job.path)
                             {
@@ -328,6 +359,7 @@ impl ThumbCache {
                     .send(ThumbResult {
                         path: job.path,
                         size: job.size,
+                        stamp: job.stamp,
                         image,
                     })
                     .is_err()
@@ -356,11 +388,14 @@ impl ThumbCache {
     /// Width divided by height of a picture, or `1.0` when the file is not a
     /// picture or its header cannot be read. Read once per path.
     pub fn aspect(&mut self, path: &Path) -> f32 {
-        let size = *self
-            .sizes
-            .entry(path.to_path_buf())
-            .or_insert_with(|| probe_image_size(path));
-        match size {
+        let stamp = thumb_stamp(path);
+        let slot = self.sizes.entry(path.to_path_buf()).or_default();
+        // The shape is a property of these bytes, so a path that now holds a
+        // different picture is measured again instead of keeping the old cell.
+        if slot.0 != stamp {
+            *slot = (stamp, probe_image_size(path));
+        }
+        match slot.1 {
             Some((w, h)) if w > 0 && h > 0 => w as f32 / h as f32,
             _ => 1.0,
         }
@@ -385,7 +420,19 @@ impl ThumbCache {
     ) -> Option<egui::TextureHandle> {
         let size = size.clamp(16, 2048);
         self.drain(ctx);
+        let stamp = thumb_stamp(path);
         let entry = self.entries.entry(path.to_path_buf()).or_default();
+        // The cached picture belongs to the bytes it was decoded from. A rename
+        // that puts another file under this name (or a copy over the top) hands
+        // this path different contents, so everything remembered about the old
+        // ones — the texture, its shape, the byte length, a failure, the size
+        // already asked for — is dropped and asked for again.
+        if stamp.is_some() && entry.stamp != stamp {
+            *entry = ThumbEntry {
+                stamp,
+                ..Default::default()
+            };
+        }
         if entry.failed {
             return None;
         }
@@ -408,6 +455,7 @@ impl ThumbCache {
                 q.push_back(ThumbJob {
                     path: path.to_path_buf(),
                     size,
+                    stamp,
                 });
                 entry.pending = Some(size);
                 entry.asked = size;
@@ -421,6 +469,12 @@ impl ThumbCache {
     fn drain(&mut self, ctx: &egui::Context) {
         while let Ok(res) = self.rx.try_recv() {
             let entry = self.entries.entry(res.path.clone()).or_default();
+            // A job started before the file changed comes back with a picture of
+            // the bytes that are no longer there: it must not be installed over
+            // the new ones' request.
+            if res.stamp.is_some() && entry.stamp != res.stamp {
+                continue;
+            }
             if entry.pending == Some(res.size) {
                 entry.pending = None;
             }

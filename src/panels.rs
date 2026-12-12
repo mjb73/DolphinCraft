@@ -271,6 +271,40 @@ impl App {
                 self.reqs.push(Request::Resize(pictures));
             }
         }
+        // Added this round, as asked: *Join Images (H)* and *Join Images (V)* —
+        // the marked pictures put side by side, or one above the other, and
+        // saved as one new file beside the first. Each needs two pictures, so
+        // the rows are greyed out with the reason in their tooltips when there
+        // are fewer.
+        {
+            let pictures: Vec<PathBuf> = self
+                .pane()
+                .selected_paths()
+                .into_iter()
+                .filter(|p| !p.is_dir() && crate::imagejoin::supported(p))
+                .collect();
+            let enough = pictures.len() >= crate::imagejoin::MIN_PICTURES;
+            let mut join_now = None;
+            for dir in [
+                crate::imagejoin::Direction::Horizontal,
+                crate::imagejoin::Direction::Vertical,
+            ] {
+                ui.add_enabled_ui(enough, |ui| {
+                    let resp = crate::menu_row(ui, dir.label(), "");
+                    if !enough {
+                        resp.clone()
+                            .on_hover_text("Mark at least two pictures to join them.");
+                    }
+                    if resp.clicked() {
+                        join_now = Some(dir);
+                        ui.close();
+                    }
+                });
+            }
+            if let Some(dir) = join_now {
+                self.reqs.push(Request::JoinImages(pictures, dir));
+            }
+        }
         // Added feature: the original's two Other View actions, and the two
         // rows that copy or move into a folder of your choosing. The Other View
         // rows are greyed out with the original's own sentence for the reason,
@@ -330,6 +364,34 @@ impl App {
             if let Some(req) = fire {
                 self.reqs.push(req);
                 ui.close();
+            }
+        }
+        // Added feature: *Convert to MP3…* — the sound of the marked m4a (or
+        // aac, wav, FLAC, Ogg, Opus, WMA) files written out as MP3 beside them.
+        // Like *Resize Image*, it works on the selection, so the row is greyed
+        // out with the reason in its tooltip when there is nothing to convert.
+        {
+            let audio: Vec<PathBuf> = self
+                .pane()
+                .selected_paths()
+                .into_iter()
+                .filter(|p| !p.is_dir() && crate::audioconvert::supported(p))
+                .collect();
+            let has = !audio.is_empty();
+            let mut convert_now = false;
+            ui.add_enabled_ui(has, |ui| {
+                let resp = crate::menu_row(ui, "Convert to MP3…", "");
+                if !has {
+                    resp.clone()
+                        .on_hover_text("Mark the m4a files to convert first.");
+                }
+                if resp.clicked() {
+                    convert_now = true;
+                    ui.close();
+                }
+            });
+            if convert_now {
+                self.reqs.push(Request::ConvertToMp3(audio));
             }
         }
         // Added feature: *Find in Files* — the content modes the original's
@@ -546,6 +608,22 @@ impl App {
                     .size(10.5)
                     .color(theme::text_faint()),
                 );
+                // Added feature: the icon view's folder captions. Off leaves the
+                // tiles as they were, with the name alone.
+                let mut info = self.config.folder_info;
+                if ui
+                    .checkbox(&mut info, "Size and contents under folders")
+                    .on_hover_text(
+                        "The icon view prints each folder's total size, its file count \
+                         and its sub-folder count under its name",
+                    )
+                    .changed()
+                {
+                    self.config.folder_info = info;
+                    self.config_dirty = true;
+                    ui.ctx().request_repaint();
+                }
+                ui.separator();
                 let mut depth = self.config.size_limit;
                 ui.horizontal(|ui| {
                     ui.label("Size of contents, up to");
@@ -1162,6 +1240,7 @@ impl App {
         self.extract_dialog(ctx);
         self.copy_dialog(ctx);
         self.resize_dialog(ctx);
+        self.convert_dialog(ctx);
         self.shortcut_dialog(ctx);
         self.about_dialog(ctx);
         self.update_dialog(ctx);
@@ -2302,6 +2381,222 @@ impl App {
         self.resize = Some(d);
     }
 
+    /// Added feature, asked for: *Convert to MP3…*.
+    ///
+    /// The window takes the marked audio files and one choice — the bitrate —
+    /// and writes each one as an MP3 beside its source. Nothing is decoded in
+    /// this window: ffmpeg does the encoding (see `audioconvert.rs`), which is
+    /// the program the machine already has for video previews. Dolphin has no
+    /// audio conversion action, so the wording, the four bitrates and the file
+    /// naming here are this build's own.
+    fn convert_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.convert.take() else {
+            return;
+        };
+        if d.running() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        // The worker's answer. Once every file has been through it, the window
+        // closes and the toast says what happened.
+        if let Some(outcome) = d.poll() {
+            let msg = outcome.message(d.last_bitrate);
+            if !outcome.written.is_empty() {
+                let here = self.pane().current_dir();
+                let first = outcome.written[0].clone();
+                if first.parent() == Some(here.as_path()) {
+                    self.reqs.push(Request::Reveal(first));
+                }
+            }
+            self.toast(&msg);
+            return;
+        }
+
+        let count = d.items.len();
+        let ready = d.ready().count();
+        let first = d.items.first().map(|i| i.name()).unwrap_or_default();
+        let first_bytes = d.items.first().and_then(|i| i.bytes);
+        let first_ext = d
+            .items
+            .first()
+            .map(|i| crate::audioconvert::extension(&i.src).to_uppercase())
+            .unwrap_or_default();
+        let mut go = false;
+        let mut close = false;
+        let mut win_open = true;
+        window_style("Convert to MP3")
+            .open(&mut win_open)
+            .show(ctx, |ui| {
+                ui.set_min_width(520.0);
+
+                // What is being converted: one name, or a count and the first.
+                let heading = if count == 1 {
+                    first.clone()
+                } else {
+                    format!("{} files, starting with {}", count, first)
+                };
+                ui.label(
+                    egui::RichText::new(theme::elide(ui, &heading, 480.0, FontId::proportional(12.5)))
+                        .size(12.5)
+                        .color(theme::text()),
+                )
+                .on_hover_text(first.clone());
+                if count > 1 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Each of the {count} files is converted on its own, beside itself; the bitrate below applies to all of them."
+                        ))
+                        .size(10.5)
+                        .color(theme::text_faint()),
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let from = match first_bytes {
+                        Some(b) => format!("{}  ·  {}", first_ext, fsutil::format_size(b)),
+                        None => first_ext.clone(),
+                    };
+                    ui.label(egui::RichText::new(from).size(12.0).color(theme::text_dim()));
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("to").size(10.5).color(theme::text_faint()));
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("MP3").size(12.0).color(theme::text()));
+                    ui.label(
+                        egui::RichText::new(format!("  ·  {} kbps", d.bitrate))
+                            .size(10.5)
+                            .color(theme::text_faint()),
+                    );
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Bitrate").size(11.5).color(theme::text_dim()));
+                    // One row of same-shaped choices, and the one in force is
+                    // drawn *as* the choice (`selectable_label`) rather than as a
+                    // plain button that looks identical whichever rate is set:
+                    // four buttons with no mark left the person pressing them and
+                    // seeing nothing happen. A press asks for a repaint as well,
+                    // because the read-out above it was drawn earlier in this
+                    // frame and the window otherwise sleeps on the old number.
+                    for preset in crate::audioconvert::BITRATES {
+                        let label = format!("{preset}");
+                        let picked = d.bitrate == preset;
+                        if ui
+                            .selectable_label(picked, label)
+                            .on_hover_text(format!("{preset} kbps"))
+                            .clicked()
+                            && !picked
+                        {
+                            d.bitrate = preset;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    ui.label(egui::RichText::new("kbps").size(11.5).color(theme::text_faint()));
+                });
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(
+                        "The MP3 carries the sound and the tags; a cover picture or a video track is dropped. The original file is left where it is.",
+                    )
+                    .size(10.5)
+                    .color(theme::text_faint()),
+                );
+
+                // Anything in the selection that cannot go through is named, so
+                // a folder, an mp3 or a film in the batch is not silently
+                // dropped.
+                let skipped: Vec<&crate::audioconvert::Item> = d
+                    .items
+                    .iter()
+                    .filter(|i| i.note.is_some())
+                    .collect();
+                if !skipped.is_empty() {
+                    ui.add_space(6.0);
+                    for item in skipped.iter().take(3) {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} — {}",
+                                theme::elide(ui, &item.name(), 240.0, FontId::proportional(10.5)),
+                                item.note.clone().unwrap_or_default()
+                            ))
+                            .size(10.5)
+                            .color(theme::text_faint()),
+                        );
+                    }
+                    if skipped.len() > 3 {
+                        ui.label(
+                            egui::RichText::new(format!("and {} more left as they are", skipped.len() - 3))
+                                .size(10.5)
+                                .color(theme::text_faint()),
+                        );
+                    }
+                }
+
+                // The name the MP3 gets, so the result is predictable before the
+                // button is pressed.
+                if let Some(item) = d.ready().next() {
+                    let out = crate::audioconvert::output_path(&item.src);
+                    let name = out
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Will be saved as {} beside the original",
+                            theme::elide(ui, &name, 360.0, FontId::proportional(10.5))
+                        ))
+                        .size(10.5)
+                        .color(theme::text_faint()),
+                    )
+                    .on_hover_text(out.display().to_string());
+                }
+
+                if let Some(err) = d.error.clone() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(err)
+                            .size(11.0)
+                            .color(theme::c(224, 122, 95)),
+                    );
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if d.running() {
+                        ui.spinner();
+                        let work = d.work.as_ref();
+                        let (done, total) = work.map(|w| (w.done, w.total)).unwrap_or((0, 0));
+                        ui.label(
+                            egui::RichText::new(format!("Converting {done} of {total}…"))
+                                .size(11.5)
+                                .color(theme::text_dim()),
+                        );
+                    } else {
+                        ui.add_enabled_ui(ready > 0, |ui| {
+                            if ui.button("Convert").clicked() {
+                                go = true;
+                            }
+                        });
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    }
+                });
+            });
+        if go {
+            d.begin();
+        }
+        if close || !win_open {
+            // A run already handed to the worker is left to finish: stopping it
+            // halfway would leave a half-written MP3 behind.
+            if d.running() {
+                self.convert = Some(d);
+            }
+            return;
+        }
+        self.convert = Some(d);
+    }
+
     /// Added feature: "Other Application…" — the chooser the original opens
     /// from the bottom of its "Open With" submenu (`&Other Application…`
     /// @0x11c387 in libKF6KIOWidgets.so.6). Every program the desktop knows is
@@ -2542,6 +2837,7 @@ impl App {
         if let Some(release) = self.update.release.clone() {
             let mut later = false;
             let mut install = false;
+            let mut open_page = false;
             window_style(&format!("DolphinCraft {} is available", release.version)).show(ctx, |ui| {
                 ui.set_min_width(460.0);
                 ui.label(
@@ -2568,14 +2864,26 @@ impl App {
                         });
                     ui.add_space(8.0);
                 }
-                ui.label(
-                    egui::RichText::new(format!(
+                // Linux replaces the running binary in place; Windows holds the
+                // file it is running from, so there the release page is the
+                // honest offer instead of a button that cannot work.
+                let offer = if crate::platform::CAN_SELF_UPDATE {
+                    format!(
                         "The file is {}, checked against the release's sha256 before this one is \
                          replaced.",
                         release.tarball
-                    ))
-                    .size(10.5)
-                    .color(theme::text_faint()),
+                    )
+                } else {
+                    format!(
+                        "The download is {} on the release page. This build cannot replace itself \
+                         while it is running on Windows.",
+                        release.tarball
+                    )
+                };
+                ui.label(
+                    egui::RichText::new(offer)
+                        .size(10.5)
+                        .color(theme::text_faint()),
                 );
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -2586,14 +2894,24 @@ impl App {
                         later = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
+                        if crate::platform::CAN_SELF_UPDATE {
+                            if ui
+                                .add(
+                                    egui::Button::new("Install and Restart")
+                                        .min_size(Vec2::new(160.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                install = true;
+                            }
+                        } else if ui
                             .add(
-                                egui::Button::new("Install and Restart")
+                                egui::Button::new("Open the Release Page")
                                     .min_size(Vec2::new(160.0, 26.0)),
                             )
                             .clicked()
                         {
-                            install = true;
+                            open_page = true;
                         }
                     });
                 });
@@ -2603,6 +2921,10 @@ impl App {
             }
             if install {
                 self.update.start_install();
+            }
+            if open_page {
+                crate::platform::open_url(&release.page);
+                self.update.dismiss();
             }
             return;
         }
@@ -2779,17 +3101,13 @@ impl App {
                             fsutil::octal_permissions(entry.mode)
                         ),
                     );
-                    use std::os::unix::fs::MetadataExt;
+                    // A Windows file has no owner in this sense; the row is
+                    // left out rather than filled with a number that means
+                    // nothing there.
                     if let Ok(md) = std::fs::metadata(&entry.path) {
-                        info_row(
-                            ui,
-                            "Owner",
-                            &format!(
-                                "{} : {}",
-                                fsutil::user_name(md.uid()),
-                                fsutil::group_name(md.gid())
-                            ),
-                        );
+                        if let Some((user, group)) = crate::platform::owner(&md) {
+                            info_row(ui, "Owner", &format!("{user} : {group}"));
+                        }
                     }
                     ui.add_space(8.0);
                     ui.separator();

@@ -1,5 +1,10 @@
 //! Dolphin-style file manager: window, toolbar, tabs, places, panes, status.
 
+// A GUI program on Windows must not open a console window behind itself; the
+// `--selftest` and `--pick` verbs still print because `main` attaches to the
+// console it was started from (see `attach_console`).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 /// The name on the window title bar, in the task switcher and in the app id.
 /// The original program declares its own name "Dolphin" (`@title` of its
 /// KAboutData block at 0x12d350); this build carries its own name instead, as
@@ -32,20 +37,25 @@ pub fn about_line() -> String {
 
 mod apps;
 mod archive;
+mod clipboard;
 mod config;
+mod audioconvert;
 mod copymove;
 mod docs;
 mod findtext;
 mod fm1;
 mod foldercolor;
+mod folderstat;
 mod fsutil;
 mod gallery;
 mod imagemeta;
+mod imagejoin;
 mod imageresize;
 mod video;
 mod dragout;
 mod panels;
 mod pick;
+mod platform;
 mod search;
 mod selectable;
 mod selftest;
@@ -138,6 +148,24 @@ pub const ADDED_TOOLS: &[AddedTool] = &[
         key: None,
         what: ToolWhat::ResizeImage,
     },
+    AddedTool {
+        label: "Join Images (H)",
+        tip: "Put the marked pictures side by side, left to right, each as tall as the tallest, in one new file here",
+        key: None,
+        what: ToolWhat::JoinImagesH,
+    },
+    AddedTool {
+        label: "Join Images (V)",
+        tip: "Stack the marked pictures one above the other, each as wide as the widest, in one new file here",
+        key: None,
+        what: ToolWhat::JoinImagesV,
+    },
+    AddedTool {
+        label: "Convert to MP3",
+        tip: "Turn the marked m4a files (and aac, wav, FLAC, Ogg, Opus and WMA) into MP3",
+        key: None,
+        what: ToolWhat::ConvertToMp3,
+    },
 ];
 
 /// One row of the *Added tools* group.
@@ -159,6 +187,9 @@ pub enum ToolWhat {
     DiskSpace,
     Compress,
     ResizeImage,
+    JoinImagesH,
+    JoinImagesV,
+    ConvertToMp3,
 }
 
 /// Remember that a tab was closed, so "Recently Closed Tabs" can put it back.
@@ -579,6 +610,15 @@ pub struct App {
     /// display where the menu does not appear can be measured instead of guessed
     /// at. Zero in normal use.
     pub diag_frames: u32,
+    /// The window's own cursor is not the theme's until a shape other than
+    /// egui's default is asked for at least once: winit starts out holding
+    /// `Named(Default)` and skips the load when the request matches it, so the
+    /// arrow the person sees is the one the window inherits from the root
+    /// window — 16 px on a bare X server, and KWin's unscaled Xwayland arrow on
+    /// a HiDPI desktop, which reads as a very small pointer. `0` waits for the
+    /// pointer to be over the window, `1` has hidden it for one frame so the
+    /// next `set_cursor_visible(true)` reloads the theme cursor, `2` is done.
+    pub cursor_setup: u8,
     /// `--sort-menu`: open the Sort By popup on the first frame so a picture of it
     /// can be taken. A click on the sort control opens it in normal use.
     pub open_sort_once: bool,
@@ -587,6 +627,9 @@ pub struct App {
     pub info_panel: bool,
     pub clipboard: Clipboard,
     pub thumbs: ThumbCache,
+    /// Added feature: what is inside each folder, measured off the drawing
+    /// thread for the captions the icon view prints under the folder tiles.
+    pub folderinfo: crate::folderstat::FolderInfo,
     /// Added feature: what another program asked the `org.freedesktop.FileManager1`
     /// service to show, drained once a frame by `poll_background`.
     pub fm1_rx: Option<std::sync::mpsc::Receiver<fm1::Fm1Call>>,
@@ -615,9 +658,15 @@ pub struct App {
     /// Added feature, asked for this round: *Resize Image…* — the marked
     /// pictures scaled to a size given in megapixels, shape kept.
     pub resize: Option<imageresize::Resize>,
+    /// Added feature, asked for: *Convert to MP3…* — the marked audio files
+    /// encoded as MP3 beside themselves.
+    pub convert: Option<audioconvert::Convert>,
     /// `--resize <picture>`: open that window on the first frame, so it can be
     /// photographed without a mouse.
     pub pending_resize: Option<PathBuf>,
+    /// `--convert-mp3 <file>`: open the MP3 window on the first frame, so it can
+    /// be photographed without a mouse (the same affordance as `--resize`).
+    pub pending_convert: Option<PathBuf>,
     /// Added feature, asked for: a picture dragged out of the window. One drag
     /// at a time; the drag itself runs on its own thread and reports back here.
     pub dragout: Option<dragout::Drag>,
@@ -1001,6 +1050,7 @@ impl App {
         let shot_mode = shot.is_some();
         let (size_tx, size_rx) = channel();
         let mut thumbs = ThumbCache::new();
+        let folderinfo = crate::folderstat::FolderInfo::new();
         // `[PreviewSettings] MaximumSize`, in MiB; 0 = files of any size.
         thumbs.set_max_mib(cfg.preview_max_mib);
         // Added feature: answer another program's "Show in folder" on
@@ -1077,6 +1127,7 @@ impl App {
             } else {
                 0
             },
+            cursor_setup: 0,
             open_sort_once: false,
             // A start is always one view. Split is chosen in the window (F3,
             // the menu switch, or "In the other pane"), and is not carried into
@@ -1087,6 +1138,7 @@ impl App {
             info_panel: cfg.info_panel,
             clipboard: Clipboard::new(),
             thumbs,
+            folderinfo,
             fm1_rx,
             config: cfg,
             reqs: Vec::new(),
@@ -1101,7 +1153,9 @@ impl App {
             copy_chooser: None,
             pending_copy_chooser: None,
             resize: None,
+            convert: None,
             pending_resize: None,
+            pending_convert: None,
             dragout: None,
             findtext: None,
             pending_findtext: None,
@@ -2349,6 +2403,7 @@ inside={} focused={}",
         let standard = self.standard_rows();
         let keys = self.config.shortcut_keys;
         let expanded = self.config.shortcuts_expanded;
+        let pinned = self.pinned_count();
         let carrying = self.shortcut_drag;
         // `[FoldersPanel] AutoScrolling` (default true, `FoldersPanelSettings`
         // ctor @0x1f9a00): one scroll per folder change, so the panel shows the
@@ -2375,7 +2430,7 @@ inside={} focused={}",
                     .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 let (fold, add, add_group) =
-                    shortcuts_header(ui, expanded, self.pinned_count());
+                    shortcuts_header(ui, expanded, pinned);
                 if fold {
                     fold_section = true;
                 }
@@ -2411,6 +2466,7 @@ inside={} focused={}",
                         remove: Option<PathBuf>,
                         colour: Option<(PathBuf, Option<[u8; 3]>)>,
                         move_to: Option<(config::Spot, config::Spot)>,
+                        empty_trash: bool,
                     }
                     let mut asked = Asked::default();
                     let mut top_rects: Vec<(usize, Rect)> = Vec::new();
@@ -2426,6 +2482,23 @@ inside={} focused={}",
                             egui::StrokeKind::Inside,
                         );
                     };
+
+                    // Added feature, asked for by the person: the two halves of
+                    // this list fold on their own. *Standard* is the set of
+                    // folders the original fixes; *Custom* is everything the
+                    // person pinned, groups included. Both sit inside the
+                    // Shortcuts group, so folding that takes the pair away.
+                    if group_header_at(
+                        ui,
+                        "Standard",
+                        self.config.standard_expanded,
+                        standard,
+                        10.0,
+                    ) {
+                        self.config.standard_expanded = !self.config.standard_expanded;
+                        self.config_dirty = true;
+                    }
+                    if self.config.standard_expanded {
 
                     for (i, (name, path, icon)) in rows.iter().take(standard).enumerate() {
                         let on_trash = path.to_string_lossy() == TRASH_URI;
@@ -2462,14 +2535,46 @@ inside={} focused={}",
                         let pick_path = path.clone();
                         resp.context_menu(|ui| {
                             ui.set_min_width(200.0);
+                            ui.set_max_width(214.0);
                             if menu_row(ui, "Open in New Tab", "").clicked() {
                                 asked.new_tab = Some(pick_path.clone());
                                 ui.close();
                             }
+                            // The Trash's own place gets the Trash's own action, so
+                            // a full Trash can be emptied from the panel without
+                            // walking into it first. It is the same row the Trash
+                            // view's background carries, and it is greyed out with
+                            // the same rule (`FUN_0018db20`).
+                            if on_trash {
+                                let has_items = fsutil::trash_root()
+                                    .join("files")
+                                    .read_dir()
+                                    .map(|mut d| d.next().is_some())
+                                    .unwrap_or(false);
+                                ui.separator();
+                                ui.add_enabled_ui(has_items, |ui| {
+                                    if menu_row(ui, EMPTY_TRASH_LABEL, "").clicked() {
+                                        asked.empty_trash = true;
+                                        ui.close();
+                                    }
+                                });
+                            }
                             colour_menu_item(ui, "Shortcut Colour", colour, &mut asked.colour, &pick_path);
                         });
                     }
+                    }
 
+                    if group_header_at(
+                        ui,
+                        "Custom",
+                        self.config.custom_expanded,
+                        pinned,
+                        10.0,
+                    ) {
+                        self.config.custom_expanded = !self.config.custom_expanded;
+                        self.config_dirty = true;
+                    }
+                    if self.config.custom_expanded {
                     // The person's own rows, in their order: each group followed
                     // by its children while it is open.
                     let mut key_no = standard;
@@ -2830,6 +2935,7 @@ inside={} focused={}",
                             finish_drag = true;
                         }
                     }
+                    }
 
                     if add_row(ui, "Add Shortcut") {
                         add_shortcut = true;
@@ -2848,6 +2954,9 @@ inside={} focused={}",
                     }
                     if let Some(m) = asked.move_to.take() {
                         move_row_to = Some(m);
+                    }
+                    if asked.empty_trash {
+                        self.reqs.push(Request::EmptyTrash);
                     }
                 }
 
@@ -3019,8 +3128,22 @@ inside={} focused={}",
                 }
 
                 ui.add_space(10.0);
-                section_header(ui, "Devices");
-                for (label, path) in fsutil::mounted_devices() {
+                // Added feature, asked for by the person: *Devices* folds like
+                // every other group. It was a bare label, which on a machine
+                // with several mounts pushed the groups under it off a short
+                // panel and gave no way to get them back but scrolling.
+                let devices = fsutil::mounted_devices();
+                if recent_group_header(
+                    ui,
+                    "Devices",
+                    self.config.devices_expanded,
+                    devices.len(),
+                ) {
+                    self.config.devices_expanded = !self.config.devices_expanded;
+                    self.config_dirty = true;
+                }
+                if self.config.devices_expanded {
+                for (label, path) in devices {
                     let selected = !is_trash && current == path;
                     let free = fsutil::free_space(&path)
                         .map(|(f, t)| {
@@ -3036,6 +3159,7 @@ inside={} focused={}",
                     if resp.clicked() {
                         navigate = Some(path.clone());
                     }
+                }
                 }
 
                 ui.add_space(12.0);
@@ -3144,7 +3268,10 @@ inside={} focused={}",
                 .unwrap_or(0);
             if config::dissolve_group(&mut self.config.bookmarks, g) {
                 self.config_dirty = true;
+                // Its shortcuts came out at the top level, so both the group and
+                // the Custom half have to be open for them to be seen.
                 self.config.shortcuts_expanded = true;
+                self.config.custom_expanded = true;
                 if kept == 0 {
                     self.toast("Group removed");
                 } else {
@@ -3245,6 +3372,19 @@ inside={} focused={}",
                 let dir = self.pane().current_dir();
                 self.reqs.push(Request::Compress(paths, dir));
             }
+            Some(ToolWhat::ConvertToMp3) => {
+                let audio: Vec<PathBuf> = self
+                    .pane()
+                    .selected_paths()
+                    .into_iter()
+                    .filter(|p| !p.is_dir() && audioconvert::supported(p))
+                    .collect();
+                if audio.is_empty() {
+                    self.toast("Mark the m4a files to convert first.");
+                } else {
+                    self.reqs.push(Request::ConvertToMp3(audio));
+                }
+            }
             Some(ToolWhat::ResizeImage) => {
                 let pictures: Vec<PathBuf> = self
                     .pane()
@@ -3258,7 +3398,30 @@ inside={} focused={}",
                     self.reqs.push(Request::Resize(pictures));
                 }
             }
+            Some(ToolWhat::JoinImagesH) => {
+                self.join_images(imagejoin::Direction::Horizontal);
+            }
+            Some(ToolWhat::JoinImagesV) => {
+                self.join_images(imagejoin::Direction::Vertical);
+            }
             None => {}
+        }
+    }
+
+    /// The *Join Images (H)* / *Join Images (V)* rows, from the side panel, the
+    /// app menu and the folder's menu alike: the marked pictures and the
+    /// direction, or a toast saying why there are too few.
+    fn join_images(&mut self, dir: imagejoin::Direction) {
+        let pictures: Vec<PathBuf> = self
+            .pane()
+            .selected_paths()
+            .into_iter()
+            .filter(|p| !p.is_dir() && imagejoin::supported(p))
+            .collect();
+        if pictures.len() < imagejoin::MIN_PICTURES {
+            self.toast("Mark at least two pictures to join them.");
+        } else {
+            self.reqs.push(Request::JoinImages(pictures, dir));
         }
     }
 
@@ -3836,6 +3999,8 @@ inside={} focused={}",
                     let tab = &mut self.tabs[self.active_tab];
                     let mut vctx = ViewCtx {
                         thumbs: &mut self.thumbs,
+                        folderinfo: &mut self.folderinfo,
+                        folder_info: self.config.folder_info,
                         clipboard: &self.clipboard,
                         reqs: &mut reqs,
                         split: self.split,
@@ -3886,6 +4051,8 @@ inside={} focused={}",
                     let left_dir = first[0].path.clone();
                     let mut vctx0 = ViewCtx {
                         thumbs: &mut self.thumbs,
+                        folderinfo: &mut self.folderinfo,
+                        folder_info: self.config.folder_info,
                         clipboard: &self.clipboard,
                         reqs: &mut reqs,
                         split: true,
@@ -3906,6 +4073,8 @@ inside={} focused={}",
 
                     let mut vctx1 = ViewCtx {
                         thumbs: &mut self.thumbs,
+                        folderinfo: &mut self.folderinfo,
+                        folder_info: self.config.folder_info,
                         clipboard: &self.clipboard,
                         reqs: &mut reqs,
                         split: true,
@@ -4089,6 +4258,10 @@ inside={} focused={}",
                     } else {
                         match std::fs::rename(&path, &target) {
                             Ok(()) => {
+                                // The name now holds other bytes: drop what was
+                                // remembered for both spellings.
+                                self.thumbs.forget(&path);
+                                self.thumbs.forget(&target);
                                 self.pane_mut().reload();
                                 if let Some(idx) =
                                     self.pane().entries.iter().position(|e| e.path == target)
@@ -4338,6 +4511,51 @@ inside={} focused={}",
                         self.resize = Some(imageresize::Resize::new(paths));
                     }
                 }
+                Request::JoinImages(paths, dir) => {
+                    // Real paths, so the joined picture lands beside the first
+                    // one even when the window was started with a short address.
+                    let paths: Vec<PathBuf> = paths
+                        .into_iter()
+                        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+                        .collect();
+                    if paths.len() < imagejoin::MIN_PICTURES {
+                        self.toast("Mark at least two pictures to join them.");
+                    } else {
+                        // One canvas, one write: a batch of forty photographs is
+                        // not forty files, so this finishes here rather than on a
+                        // worker with a progress window to tend.
+                        match imagejoin::join(&paths, dir) {
+                            Ok(out) => {
+                                let name = out
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                self.pane_mut().reload();
+                                self.pane_mut().pending_select = Some(name.clone());
+                                self.pane_mut().apply_pending_select();
+                                self.toast(&format!(
+                                    "{} pictures joined {} into {name}.",
+                                    paths.len(),
+                                    dir.phrase()
+                                ));
+                            }
+                            Err(why) => self.toast(&why),
+                        }
+                    }
+                }
+                Request::ConvertToMp3(paths) => {
+                    // Real paths, so each MP3 lands beside its own source even
+                    // when the window was started with a short address.
+                    let paths: Vec<PathBuf> = paths
+                        .into_iter()
+                        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+                        .collect();
+                    if paths.is_empty() {
+                        self.toast("Mark the m4a files to convert first.");
+                    } else {
+                        self.convert = Some(audioconvert::Convert::new(paths));
+                    }
+                }
                 Request::DragOut(paths) => {
                     // The gesture asks again on every frame the button is held
                     // down and has travelled far enough; only the first ask
@@ -4348,6 +4566,19 @@ inside={} focused={}",
                             Err(why) => self.toast(&why),
                         }
                     }
+                }
+                Request::DropInto { paths, dest, copy } => {
+                    // Added feature, asked for: an item let go over a folder in
+                    // the same view. The ordinary gesture moves it, as the
+                    // original does; Ctrl makes a copy. `copy_into` does the
+                    // work, so a drop and *Copy To…* cannot drift.
+                    let mode = if copy {
+                        copymove::Mode::Copy
+                    } else {
+                        copymove::Mode::Move
+                    };
+                    let dest = std::fs::canonicalize(&dest).unwrap_or(dest);
+                    self.copy_into(mode, paths, dest);
                 }
                 Request::Reveal(path) => {
                     let parent = path
@@ -4379,7 +4610,12 @@ inside={} focused={}",
                     if !paths.is_empty() {
                         self.clipboard.paths = paths;
                         self.clipboard.cut = true;
-                        self.toast("Cut to clipboard");
+                        // The system clipboard carries them too, so another program can
+                        // paste what was copied here (and vice versa, see Paste).
+                        match clipboard::publish(&self.clipboard.paths, true) {
+                            Ok(()) => self.toast("Cut to clipboard"),
+                            Err(e) => self.toast(&format!("Cut here only — {e}")),
+                        }
                     }
                 }
                 Request::Copy => {
@@ -4387,18 +4623,31 @@ inside={} focused={}",
                     if !paths.is_empty() {
                         self.clipboard.paths = paths;
                         self.clipboard.cut = false;
-                        self.toast("Copied to clipboard");
+                        match clipboard::publish(&self.clipboard.paths, false) {
+                            Ok(()) => self.toast("Copied to clipboard"),
+                            Err(e) => self.toast(&format!("Copied here only — {e}")),
+                        }
                     }
                 }
                 Request::Paste => {
                     let dest = self.pane().current_dir();
+                    // The system clipboard first: that is what makes this a general
+                    // capability rather than a private list, so a file copied in Dolphin
+                    // (or anywhere else) pastes here. The internal list is the fallback
+                    // for a copy this program made while no X clipboard was reachable.
+                    let (sys_paths, sys_cut) = clipboard::read();
+                    let (sources, cut) = if sys_paths.is_empty() {
+                        (self.clipboard.paths.clone(), self.clipboard.cut)
+                    } else {
+                        (sys_paths, sys_cut)
+                    };
                     let mut problems = Vec::new();
                     let mut done = 0;
-                    for src in self.clipboard.paths.clone() {
+                    for src in sources {
                         // The same name a drop would take: the item's own, then
                         // `name 1`, `name 2`… so a paste never overwrites.
                         let target = free_target(&dest, &src);
-                        let res = if self.clipboard.cut {
+                        let res = if cut {
                             std::fs::rename(&src, &target).map_err(|e| e.to_string())
                         } else if src.is_dir() {
                             copy_dir(&src, &target)
@@ -4412,7 +4661,7 @@ inside={} focused={}",
                             Err(e) => problems.push(e),
                         }
                     }
-                    if self.clipboard.cut {
+                    if cut {
                         self.clipboard.paths.clear();
                     }
                     if problems.is_empty() {
@@ -4909,6 +5158,10 @@ inside={} focused={}",
             records,
             at: Instant::now(),
         });
+        // What left is no longer there to preview.
+        for p in &paths {
+            self.thumbs.forget(p);
+        }
         self.reload_after_delete();
     }
 
@@ -4916,6 +5169,10 @@ inside={} focused={}",
     /// for the same action, so the little toast reads the same way.
     pub fn delete_now(&mut self, paths: Vec<PathBuf>) {
         let (gone, problems) = fsutil::delete_permanently(&paths);
+        // Nothing that went can be previewed from its old name any more.
+        for p in &paths {
+            self.thumbs.forget(p);
+        }
         // A permanent delete ends the offer: what went cannot come back, and an
         // older offer would put something else back under a misleading toast.
         self.undo_trash = None;
@@ -4941,22 +5198,23 @@ inside={} focused={}",
     /// `Confirmations` group of `kiorc`); it ships on here, because nothing can
     /// be brought back from this one.
     pub fn ask_or_empty_trash(&mut self) {
-        let items = self.pane().entries.len();
-        if items == 0 && self.pane().is_trash() {
+        // Asked of the disk, not of the open view: the panel's Trash row and the
+        // Trash view's background both offer this while the Trash may not be the
+        // folder on screen, and the view's own list goes stale when another
+        // program (or Dolphin itself) puts something in the Trash. The count in
+        // the question has to be the one about to be deleted.
+        let items = fsutil::list_trash().len();
+        if items == 0 {
             self.toast("The Trash is already empty.");
             return;
         }
         if self.config.confirm_empty_trash {
             self.confirm = Some(Confirm {
                 title: "Empty Trash".to_string(),
-                body: if items > 0 && self.pane().is_trash() {
-                    format!(
-                        "Empty the Trash and delete its {items} item{} for good?",
-                        if items == 1 { "" } else { "s" }
-                    )
-                } else {
-                    "Empty the Trash and delete everything in it for good?".to_string()
-                },
+                body: format!(
+                    "Empty the Trash and delete its {items} item{} for good?",
+                    if items == 1 { "" } else { "s" }
+                ),
                 action: ConfirmAction::EmptyTrash,
             });
             return;
@@ -5207,6 +5465,7 @@ inside={} focused={}",
                 None => {
                     self.config.bookmarks.push(config::Bookmark::group(name));
                     self.config.shortcuts_expanded = true;
+                    self.config.custom_expanded = true;
                     self.toast("Group added");
                 }
             }
@@ -5264,6 +5523,7 @@ inside={} focused={}",
                 None => {
                     self.config.bookmarks.push(config::Bookmark::plain(name, path));
                     self.config.shortcuts_expanded = true;
+                    self.config.custom_expanded = true;
                     self.toast("Shortcut added");
                 }
             },
@@ -6106,6 +6366,17 @@ impl eframe::App for App {
                 self.reqs.push(Request::Resize(vec![picture]));
             }
         }
+        // `--convert-mp3 <file>`: the same for the MP3 window.
+        if let Some(audio) = self.pending_convert.clone() {
+            if self.frames > 2 {
+                self.pending_convert = None;
+                if let Some(name) = audio.file_name() {
+                    self.pane_mut().pending_select = Some(name.to_string_lossy().to_string());
+                    self.pane_mut().apply_pending_select();
+                }
+                self.reqs.push(Request::ConvertToMp3(vec![audio]));
+            }
+        }
         // `--trash-demo <folder>`: mark everything in that folder and take it to
         // the Trash once the listing is there, so the toast and its Undo button
         // can be photographed. It never deletes anything for good.
@@ -6151,6 +6422,7 @@ impl eframe::App for App {
         // the window, not to anything in it.
         self.window_frame(ctx);
         self.thumbs.poll(ctx);
+        self.folderinfo.poll(ctx);
         self.big.poll(ctx);
 
         // A captured picture must not rewrite the person's settings. Outside a
@@ -6182,6 +6454,25 @@ impl eframe::App for App {
         // the install finished but unread.
         if self.update.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
+        // Give the window the theme's own cursor, once, the first time the
+        // pointer is over it. Asked for at the end of the frame so no widget's
+        // own cursor request overwrites the two steps: hide for one frame, then
+        // show — the show is the one winit path that reloads the cursor from the
+        // display's `Xcursor.theme`/`Xcursor.size` resources at the size the
+        // desktop asks for, instead of leaving the window with the root
+        // window's (unscaled, small) arrow. See the field's comment.
+        if self.cursor_setup < 2 && ctx.input(|i| i.pointer.hover_pos().is_some()) {
+            if self.cursor_setup == 0 {
+                ctx.set_cursor_icon(egui::CursorIcon::None);
+                self.cursor_setup = 1;
+            } else {
+                ctx.set_cursor_icon(egui::CursorIcon::Default);
+                self.cursor_setup = 2;
+            }
+            // The window otherwise sleeps until the next input, and the second
+            // half of the pair would wait for a mouse move.
+            ctx.request_repaint();
         }
     }
 
@@ -6387,20 +6678,27 @@ fn small_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
-fn section_header(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(6.0);
-    ui.label(
-        egui::RichText::new(text)
-            .size(10.5)
-            .color(theme::text_dim()),
-    );
-    ui.add_space(2.0);
-}
-
 /// A group heading in the navigation panel that folds its rows away, drawn in
 /// the same shape as the Shortcuts heading: a chevron, the name, and how many
 /// rows are inside. Returns true when the heading itself was clicked.
 fn recent_group_header(ui: &mut egui::Ui, text: &str, expanded: bool, count: usize) -> bool {
+    group_header_at(ui, text, expanded, count, 0.0)
+}
+
+/// A panel group heading, shifted `indent` px to the right of the panel's own
+/// margin.
+///
+/// The Shortcuts group now holds two groups of its own — *Standard* and
+/// *Custom* — and a nested heading drawn at the outer margin would read as a
+/// third top-level group. The indent is what makes it a child: the chevron moves
+/// in with the words, and the rows under it line up under the words.
+fn group_header_at(
+    ui: &mut egui::Ui,
+    text: &str,
+    expanded: bool,
+    count: usize,
+    indent: f32,
+) -> bool {
     ui.add_space(4.0);
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
@@ -6409,7 +6707,7 @@ fn recent_group_header(ui: &mut egui::Ui, text: &str, expanded: bool, count: usi
             .rect_filled(rect.shrink2(Vec2::new(1.0, 1.0)), CornerRadius::same(3), theme::row_hover());
     }
     let chev = Rect::from_center_size(
-        Pos2::new(rect.left() + 8.0, rect.center().y),
+        Pos2::new(rect.left() + 8.0 + indent, rect.center().y),
         Vec2::splat(12.0),
     );
     theme::draw_glyph(
@@ -6419,7 +6717,7 @@ fn recent_group_header(ui: &mut egui::Ui, text: &str, expanded: bool, count: usi
         theme::text_dim(),
     );
     ui.painter().text(
-        Pos2::new(rect.left() + 19.0, rect.center().y),
+        Pos2::new(rect.left() + 19.0 + indent, rect.center().y),
         Align2::LEFT_CENTER,
         text,
         FontId::proportional(10.5),
@@ -6909,7 +7207,24 @@ fn free_target(dest: &Path, src: &Path) -> PathBuf {
     copymove::free_target(dest, src)
 }
 
+/// A Windows GUI program is built without a console, so `--selftest` and
+/// `--pick` would print into nothing. Attaching to the console the program was
+/// started from restores them; the call is best-effort, since a launch from the
+/// desktop has no parent console and does not want one. Rust reads the standard
+/// handles lazily, so this must be the first thing that runs.
+#[cfg(windows)]
+fn attach_console() {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_console() {}
+
 fn main() -> eframe::Result<()> {
+    attach_console();
     let mut screenshot: Option<PathBuf> = None;
     let mut start_dir: Option<PathBuf> = None;
     let mut start_zoom: Option<u8> = None;
@@ -6928,6 +7243,7 @@ fn main() -> eframe::Result<()> {
     let mut start_compress = false;
     let mut start_extract: Option<PathBuf> = None;
     let mut start_resize: Option<PathBuf> = None;
+    let mut start_convert: Option<PathBuf> = None;
     // Added feature capture: `--copy-chooser copy|move` opens the Copy To… /
     // Move To… window on the first frame.
     let mut start_copy_chooser: Option<copymove::Mode> = None;
@@ -6974,7 +7290,7 @@ fn main() -> eframe::Result<()> {
     // directions between its X11 and Wayland programs, so a Wayland-native
     // program on the other end still works. `DOLPHINCRAFT_BACKEND=wayland` keeps
     // the compositor's own path, at the cost of the two drags.
-    if std::env::var_os("DISPLAY").is_some() {
+    if cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_some() {
         let keep_wayland = std::env::var("DOLPHINCRAFT_BACKEND")
             .map(|choice| choice.eq_ignore_ascii_case("wayland"))
             .unwrap_or(false);
@@ -7096,6 +7412,21 @@ fn main() -> eframe::Result<()> {
                         }
                     }
                     start_resize = Some(picture);
+                    i += 1;
+                }
+            }
+            // Added feature, asked for: `--convert-mp3 <file>` opens the MP3
+            // window on that file (its folder is shown behind it), for
+            // photographs and for anyone who wants it straight away.
+            "--convert-mp3" => {
+                if i + 1 < args.len() {
+                    let audio = PathBuf::from(&args[i + 1]);
+                    if start_dir.is_none() {
+                        if let Some(parent) = audio.parent() {
+                            start_dir = Some(parent.to_path_buf());
+                        }
+                    }
+                    start_convert = Some(audio);
                     i += 1;
                 }
             }
@@ -7339,6 +7670,7 @@ fn main() -> eframe::Result<()> {
             }
             app.pending_extract = start_extract.clone();
             app.pending_resize = start_resize.clone();
+            app.pending_convert = start_convert.clone();
             app.pending_copy_chooser = start_copy_chooser;
             Ok(Box::new(app))
         }),

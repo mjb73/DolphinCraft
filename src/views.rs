@@ -17,6 +17,13 @@ const LEADER_W: f32 = 12.0;
 
 pub struct ViewCtx<'a> {
     pub thumbs: &'a mut ThumbCache,
+    /// Added feature: the answer to "what is inside this folder", for the
+    /// captions the icon view prints under the folder tiles. Shared by both
+    /// panes and kept for the session, so browsing in and out of a folder does
+    /// not measure it again.
+    pub folderinfo: &'a mut crate::folderstat::FolderInfo,
+    /// Whether those captions are drawn (Settings ▸ Previews and sizes).
+    pub folder_info: bool,
     pub clipboard: &'a Clipboard,
     pub reqs: &'a mut Vec<Request>,
     pub split: bool,
@@ -215,6 +222,25 @@ pub struct BackgroundMenu {
     pub new_docs: Vec<usize>,
 }
 
+/// Right-clicking the Trash's own background. The original's Trash view offers
+/// the Trash actions on empty space (`FUN_0018db20`), and its *Create New* menu
+/// is not among them; *Empty Trash* is the row, disabled while there is nothing
+/// in the Trash.
+fn trash_background_menu(ui: &mut egui::Ui, empty: bool, reqs: &mut Vec<Request>) {
+    ui.set_min_width(208.0);
+    ui.set_max_width(240.0);
+    let mut ask = false;
+    ui.add_enabled_ui(!empty, |ui| {
+        if ui.button(crate::EMPTY_TRASH_LABEL).clicked() {
+            ask = true;
+        }
+    });
+    if ask {
+        reqs.push(Request::EmptyTrash);
+        ui.close();
+    }
+}
+
 /// Right-clicking the folder's own background: the same list Explorer puts there
 /// — *View*, *Sort By*, *Refresh*, *Cut*, *Copy*, *Paste*, *Create New*,
 /// *Copy Location*, *Open in Terminal*, *Properties*.
@@ -352,6 +378,59 @@ fn picture_radius(icon: f32) -> f32 {
     (icon * 0.035).clamp(3.0, crate::gallery::PICTURE_CORNER as f32)
 }
 
+/// Added feature, asked for: "there should be a little icon that moves with the
+/// mouse cursor indicating you are carrying a file". One small tile — the item's
+/// own kind icon on a plate of the window's own surface — a few pixels below and
+/// right of the pointer, so it never covers the row being aimed at. More than one
+/// item draws two plates with the first stacked behind, and the count in a badge
+/// on the corner.
+///
+/// It is painted on the `Tooltip` layer, so the pane's scroll area cannot clip it
+/// and it floats over the rows exactly as a tooltip would.
+fn draw_carry_tile(ctx: &egui::Context, pos: Pos2, drag: &crate::state::DragPickup) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        Id::new("carry_tile"),
+    ));
+    const W: f32 = 30.0;
+    const H: f32 = 34.0;
+    let size = Vec2::new(W, H);
+    let tile = Rect::from_min_size(pos + Vec2::new(12.0, 10.0), size);
+    if drag.paths.len() > 1 {
+        let behind = tile.translate(Vec2::new(4.0, -3.0));
+        painter.rect(
+            behind,
+            CornerRadius::same(6),
+            theme::toolbar_bg(),
+            Stroke::new(1.0_f32, theme::border()),
+            egui::StrokeKind::Inside,
+        );
+    }
+    painter.rect(
+        tile,
+        CornerRadius::same(6),
+        theme::toolbar_bg(),
+        Stroke::new(1.0_f32, theme::accent()),
+        egui::StrokeKind::Inside,
+    );
+    let icon = Rect::from_center_size(tile.center(), Vec2::splat(20.0));
+    theme::draw_kind_icon(&painter, icon, drag.kind, false);
+    if drag.paths.len() > 1 {
+        let badge = Rect::from_center_size(
+            Pos2::new(tile.right() - 5.0, tile.bottom() - 5.0),
+            Vec2::splat(15.0),
+        );
+        painter.circle_filled(badge.center(), 7.5, theme::accent());
+        painter.text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            format!("{}", drag.paths.len()),
+            FontId::proportional(10.0),
+            theme::on_band(),
+        );
+    }
+}
+
 impl Pane {
     pub fn ui(&mut self, ui: &mut egui::Ui, vctx: &mut ViewCtx) {
         let rect = ui.available_rect_before_wrap();
@@ -389,24 +468,47 @@ impl Pane {
         let in_trash = self.is_trash();
         let dir = self.current_dir();
         let bg_rect = child.available_rect_before_wrap();
-        if !in_trash && bg_rect.width() > 8.0 && bg_rect.height() > 8.0 {
-            let bg = child.interact(bg_rect, Id::new(("dir_background", self.id)), Sense::click());
-            // What the menu needs, copied out of the pane and the clipboard before
-            // the closure borrows both.
-            let menu = BackgroundMenu {
-                dir: dir.clone(),
-                view: self.view,
-                pictures: self.pictures,
-                sort: self.sort,
-                asc: self.asc,
-                marked: self.sel.len(),
-                can_paste: !vctx.clipboard.paths.is_empty(),
-                new_docs: vctx.new_docs.clone(),
-            };
-            if !vctx.pick {
-                bg.context_menu(|ui| background_menu(ui, &menu, vctx.reqs));
+        if bg_rect.width() > 8.0 && bg_rect.height() > 8.0 {
+            if in_trash {
+                // The Trash's own empty space, where the original puts the
+                // Trash actions. Its *Create New* menu has no meaning here —
+                // nothing made in the Trash could ever leave it — so the
+                // background carries *Empty Trash* alone, greyed out while
+                // there is nothing to empty (`FUN_0018db20`). Without this row
+                // the only way out of a full Trash was a right-click on a row
+                // or three levels into the app menu, which reads as "there is
+                // no way to empty the trash".
+                let empty = self.display_entries().is_empty();
+                let bg = child.interact(
+                    bg_rect,
+                    Id::new(("trash_background", self.id)),
+                    Sense::click(),
+                );
+                if !vctx.pick {
+                    bg.context_menu(|ui| trash_background_menu(ui, empty, vctx.reqs));
+                }
+            } else {
+                let bg = child.interact(
+                    bg_rect,
+                    Id::new(("dir_background", self.id)),
+                    Sense::click(),
+                );
+                // What the menu needs, copied out of the pane and the clipboard
+                // before the closure borrows both.
+                let menu = BackgroundMenu {
+                    dir: dir.clone(),
+                    view: self.view,
+                    pictures: self.pictures,
+                    sort: self.sort,
+                    asc: self.asc,
+                    marked: self.sel.len(),
+                    can_paste: !vctx.clipboard.paths.is_empty(),
+                    new_docs: vctx.new_docs.clone(),
+                };
+                if !vctx.pick {
+                    bg.context_menu(|ui| background_menu(ui, &menu, vctx.reqs));
+                }
             }
-
         }
 
         // Ctrl + wheel zooms the view, the same one-step-per-notch change the
@@ -414,6 +516,13 @@ impl Pane {
         if self.wheel_zoom_ui(&child) {
             vctx.reqs.push(Request::ZoomChanged);
         }
+
+        // Added feature, asked for: dragging an item out of the list and letting
+        // go over a folder in the same view moves it there (Ctrl copies). The
+        // drop has to name the folder under the pointer, and a row cannot see the
+        // other rows' rects, so each view records the ones it drew this frame and
+        // the answer is worked out once they are all in (`drop_tick`, below).
+        self.row_hits.clear();
 
         if self.pictures {
             // The gallery replaces whichever of the three layouts is underneath,
@@ -426,6 +535,8 @@ impl Pane {
                 ViewMode::Compact => self.ui_compact(&mut child, vctx),
             }
         }
+
+        self.drop_tick(&child, vctx);
 
         // Active view marker: a thin line along the top of the focused view.
         if vctx.split && vctx.active {
@@ -1172,7 +1283,7 @@ impl Pane {
                     for idx in range {
                         let (rect, resp) = ui.allocate_exact_size(
                             Vec2::new(ui.available_width(), row_h),
-                            Sense::click(),
+                            Sense::click_and_drag(),
                         );
                         if !ui.is_rect_visible(rect) {
                             continue;
@@ -1509,7 +1620,7 @@ impl Pane {
                             for idx in start..end {
                                 let (rect, resp) = ui.allocate_exact_size(
                                     Vec2::new(widths[idx], cell_h),
-                                    Sense::click(),
+                                    Sense::click_and_drag(),
                                 );
                                 if !ui.is_rect_visible(rect) {
                                     continue;
@@ -1676,6 +1787,21 @@ impl Pane {
             ),
             shape,
         );
+        // Added feature, asked for: what is inside a folder, written on the
+        // folder itself — the size of everything below it, the file count and the
+        // sub-folder count, on the tile's front face rather than under its name.
+        // The walk runs on a worker thread (folderstat), so the first frames of a
+        // big folder simply carry the plain icon.
+        let face_lines: Option<Vec<String>> = if vctx.folder_info && entry.is_dir {
+            Some(match vctx.folderinfo.get(&entry.path) {
+                Some(i) => crate::folderstat::face_lines(i),
+                // Still being measured: no numbers rather than an ellipsis on the
+                // folder's face, which would read as a truncated name.
+                None => Vec::new(),
+            })
+        } else {
+            None
+        };
         let mut drew_thumb = false;
         if self.previews && entry.has_preview() {
             // Previews are shown from the smallest zoom level up, as in the
@@ -1701,14 +1827,18 @@ impl Pane {
             }
         }
         if !drew_thumb {
+            let box_rect = Rect::from_center_size(icon_rect.center(), Vec2::splat(icon));
             theme::draw_kind_icon_tinted_ext(
                 ui.painter(),
-                Rect::from_center_size(icon_rect.center(), Vec2::splat(icon)),
+                box_rect,
                 if entry.is_symlink { Kind::Link } else { entry.kind },
                 entry.broken,
                 row_tint(&entry, selected),
                 &entry.extension(),
             );
+            if let Some(lines) = face_lines.as_deref() {
+                theme::draw_folder_face(ui.painter(), box_rect, lines);
+            }
         }
 
         // Labels sit under the icon box's bottom edge, not under the picture, so
@@ -1788,6 +1918,14 @@ impl Pane {
             }
         }
 
+        // The tile is too small to hold the whole sentence, so the same numbers
+        // are repeated on hover, where nothing is cut.
+        if let Some(lines) = face_lines.as_deref() {
+            if lines.len() > 1 {
+                let _ = resp.clone().on_hover_text(lines.join(" \u{b7} "));
+            }
+        }
+
         self.handle_row_interaction(ui, rect, resp, idx, vctx);
     }
 
@@ -1859,7 +1997,7 @@ impl Pane {
                                     break;
                                 }
                                 let (rect, resp) =
-                                    ui.allocate_exact_size(Vec2::new(cell_w, row_h), Sense::click());
+                                    ui.allocate_exact_size(Vec2::new(cell_w, row_h), Sense::click_and_drag());
                                 if !ui.is_rect_visible(rect) {
                                     continue;
                                 }
@@ -1986,6 +2124,8 @@ impl Pane {
         idx: usize,
         vctx: &mut ViewCtx,
     ) {
+        // The row this frame drew, for the drop's hit test (`Pane::drop_target`).
+        self.row_hits.push((idx, _rect));
         // The mark as it stood before this press: a click that lands on the one
         // item already marked is a second click on it, not a new selection.
         let marked_already = self.sel.len() == 1 && self.sel.contains(&idx);
@@ -2050,12 +2190,14 @@ impl Pane {
                 vctx.reqs.push(Request::OpenInNewTab(entry.path));
             }
         }
-        // Added feature, asked for: a file carried out of the window and into
-        // another program. The press that marked the item becomes the drag once
-        // the pointer has travelled far enough — so a click is still a click.
-        // The press has to be remembered by *where it began*, not by the row's
-        // own "held" flag: a row with a click sense lets that flag go as soon as
-        // the pointer leaves it, which is exactly what a drag does.
+        // Added feature, asked for: a drag out of the list, in either direction —
+        // let go over a folder in this view and the items move there; carried
+        // out of the window and it becomes a hand-over to another program, as
+        // before. The press that marked the item becomes the drag once the
+        // pointer has travelled far enough, so a click is still a click. The
+        // press has to be remembered by *where it began*, not by the row's own
+        // "held" flag: a row with a click sense lets that flag go as soon as the
+        // pointer leaves it, which is exactly what a drag does.
         let carried = ui.input(|i| {
             match (i.pointer.press_origin(), i.pointer.latest_pos()) {
                 (Some(from), Some(to)) if _rect.contains(from) && i.pointer.any_down() => {
@@ -2065,20 +2207,46 @@ impl Pane {
             }
         });
         if std::env::var_os("DOLPHINCRAFT_DRAG_TRACE").is_some() && carried {
-            eprintln!("drag trace: row {idx} carried away, handing the files over");
+            eprintln!("drag trace: row {idx} carried away");
         }
-        {
-            if carried {
-                let files: Vec<std::path::PathBuf> = if self.sel.contains(&idx) && self.sel.len() > 1 {
-                    self.selected_paths()
-                } else {
-                    self.display_entries()
-                        .get(idx)
-                        .map(|entry| vec![entry.path.clone()])
-                        .unwrap_or_default()
-                };
-                if !files.is_empty() {
+        if carried {
+            let files: Vec<std::path::PathBuf> = if self.sel.contains(&idx) && self.sel.len() > 1 {
+                self.selected_paths()
+            } else {
+                self.display_entries()
+                    .get(idx)
+                    .map(|entry| vec![entry.path.clone()])
+                    .unwrap_or_default()
+            };
+            if !files.is_empty() {
+                let outside = ui
+                    .input(|i| i.pointer.latest_pos())
+                    .map(|pos| !ui.ctx().content_rect().contains(pos))
+                    .unwrap_or(false);
+                if outside {
+                    // The pointer left the window: this is another program's
+                    // drop now, and the in-view one is over. `Request::DragOut`
+                    // asks again every frame and the window takes only the
+                    // first, so one press is one hand-over.
+                    if self.drag.take().is_some()
+                        && std::env::var_os("DOLPHINCRAFT_DRAG_TRACE").is_some()
+                    {
+                        eprintln!("drag trace: left the window, handing over");
+                    }
                     vctx.reqs.push(Request::DragOut(files));
+                } else if self.drag.is_none() {
+                    let kind = self
+                        .display_entries()
+                        .get(idx)
+                        .map(|entry| entry.kind)
+                        .unwrap_or(crate::fsutil::Kind::File);
+                    self.drag = Some(crate::state::DragPickup {
+                        from: idx,
+                        paths: files,
+                        kind,
+                        over: None,
+                    });
+                    ui.ctx().request_repaint();
                 }
             }
         }
@@ -2245,6 +2413,60 @@ impl Pane {
                             .clicked()
                         {
                             vctx.reqs.push(Request::Resize(pictures));
+                            ui.close();
+                        }
+                    }
+                }
+                // Added this round, as asked: *Join Images (H)* and
+                // *Join Images (V)* — the marked pictures put side by side, or
+                // one above the other, and saved as one new file beside the
+                // first. Two pictures are the fewest that can be joined, so the
+                // rows only appear when there are that many.
+                {
+                    let pictures: Vec<std::path::PathBuf> = selected_paths
+                        .iter()
+                        .filter(|p| !p.is_dir() && crate::imagejoin::supported(p))
+                        .cloned()
+                        .collect();
+                    if pictures.len() >= crate::imagejoin::MIN_PICTURES {
+                        for (dir, hint) in [
+                            (
+                                crate::imagejoin::Direction::Horizontal,
+                                "Put these pictures side by side, left to right, in one new file",
+                            ),
+                            (
+                                crate::imagejoin::Direction::Vertical,
+                                "Stack these pictures one above the other in one new file",
+                            ),
+                        ] {
+                            if ui
+                                .button(dir.label())
+                                .on_hover_text(hint)
+                                .clicked()
+                            {
+                                vctx.reqs.push(Request::JoinImages(pictures.clone(), dir));
+                                ui.close();
+                            }
+                        }
+                    }
+                }
+                // Added feature, asked for: *Convert to MP3…* — the sound of the
+                // marked m4a (and aac, wav, FLAC, Ogg, Opus, WMA) written out as
+                // an MP3 beside each source. Same shape as *Resize Image…*: it
+                // works on the whole selection, so an album goes in one go.
+                {
+                    let audio: Vec<std::path::PathBuf> = selected_paths
+                        .iter()
+                        .filter(|p| !p.is_dir() && crate::audioconvert::supported(p))
+                        .cloned()
+                        .collect();
+                    if !audio.is_empty() {
+                        if ui
+                            .button("Convert to MP3…")
+                            .on_hover_text("Write an MP3 beside each of these files at a bitrate you choose")
+                            .clicked()
+                        {
+                            vctx.reqs.push(Request::ConvertToMp3(audio));
                             ui.close();
                         }
                     }
@@ -2442,6 +2664,108 @@ impl Pane {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Dropping onto a folder in this view
+    // -----------------------------------------------------------------------
+
+    /// Added feature, asked for: which row is under `pos`, when that row is a
+    /// folder the carried items can go into. A folder that is itself one of the
+    /// carried items cannot take them, and neither can a folder inside one of
+    /// them — `copymove::plan` refuses both, and the ring should not promise a
+    /// drop that would be skipped.
+    pub(crate) fn drop_target(&self, pos: Pos2) -> Option<usize> {
+        let drag = self.drag.as_ref()?;
+        let idx = self
+            .row_hits
+            .iter()
+            .find(|(_, rect)| rect.contains(pos))
+            .map(|(idx, _)| *idx)?;
+        let entry = self.display_entries().get(idx)?;
+        if !entry.is_dir {
+            return None;
+        }
+        let dest = &entry.path;
+        if drag
+            .paths
+            .iter()
+            .any(|src| src == dest || dest.starts_with(src))
+        {
+            return None;
+        }
+        Some(idx)
+    }
+
+    /// One frame of the drag: name the folder under the pointer, draw the ring
+    /// around it, and when the button comes up there move the items into it
+    /// (Ctrl copies). Escape, or letting go anywhere else, puts the drag down and
+    /// the items stay where they were.
+    fn drop_tick(&mut self, ui: &egui::Ui, vctx: &mut ViewCtx) {
+        if self.drag.is_none() {
+            return;
+        }
+        let pointer = ui.input(|i| i.pointer.latest_pos());
+        // Added feature, asked for: the pointer itself says a file is being
+        // carried — an open hand becomes a closed one, and a small tile of the
+        // item follows it, so the gesture never looks like a bare press.
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        if let (Some(pos), Some(drag)) = (pointer, self.drag.as_ref()) {
+            draw_carry_tile(ui.ctx(), pos, drag);
+            ui.ctx().request_repaint();
+        }
+        let over = pointer.and_then(|pos| self.drop_target(pos));
+        if let Some(drag) = &mut self.drag {
+            drag.over = over;
+        }
+        if let Some(rect) = over.and_then(|idx| {
+            self.row_hits
+                .iter()
+                .find(|(i, _)| *i == idx)
+                .map(|(_, rect)| *rect)
+        }) {
+            ui.painter().rect_stroke(
+                rect.shrink(1.5),
+                CornerRadius::same(4),
+                Stroke::new(2.0_f32, theme::accent()),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let (released, escape, copy) = ui.input(|i| {
+            (
+                i.pointer.any_released(),
+                i.key_pressed(egui::Key::Escape),
+                i.modifiers.ctrl || i.modifiers.command,
+            )
+        });
+        if !released && !escape {
+            return;
+        }
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if escape {
+            if std::env::var_os("DOLPHINCRAFT_DRAG_TRACE").is_some() {
+                eprintln!("drag trace: put down, nothing moved");
+            }
+            return;
+        }
+        if let Some(dest) = over
+            .and_then(|idx| self.display_entries().get(idx))
+            .map(|entry| entry.path.clone())
+        {
+            if std::env::var_os("DOLPHINCRAFT_DRAG_TRACE").is_some() {
+                eprintln!(
+                    "drag trace: let go over {dest:?} ({} carried, copy={copy})",
+                    drag.paths.len()
+                );
+            }
+            vctx.reqs.push(Request::DropInto {
+                paths: drag.paths,
+                dest,
+                copy,
+            });
+        }
+    }
+
     fn empty_message(&self, ui: &mut egui::Ui, vctx: &mut ViewCtx) {
         let _ = vctx;
         let (text, hint) = if let Some(err) = &self.error {
@@ -2494,6 +2818,7 @@ impl Pane {
 pub const ICON_CELL_PAD: f32 = 4.0;
 /// Gap between two neighbouring cells.
 pub const ICON_CELL_GAP: f32 = 2.0;
+
 
 /// The size a preview takes inside an `icon` × `icon` box when the picture's
 /// width/height ratio is `aspect`.

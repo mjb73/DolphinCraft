@@ -147,6 +147,7 @@ pub fn is_picture_path(path: &Path) -> bool {
             | "tif"
             | "tiff"
             | "svg"
+            | "svgz"
             | "ico"
             | "heic"
             | "avif"

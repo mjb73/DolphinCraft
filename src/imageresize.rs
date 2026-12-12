@@ -194,7 +194,7 @@ pub fn output_path(src: &Path, mp: f64, replace: bool) -> PathBuf {
 }
 
 /// The first free name of the same shape: `x.jpg`, `x (1).jpg`, `x (2).jpg`…
-fn step_aside(want: &Path) -> PathBuf {
+pub(crate) fn step_aside(want: &Path) -> PathBuf {
     if !want.exists() {
         return want.to_path_buf();
     }
@@ -232,7 +232,7 @@ fn part_path(out: &Path) -> PathBuf {
 }
 
 /// Write the picture in the format its extension asks for.
-fn write_picture(img: &DynamicImage, out: &Path, quality: u8) -> Result<(), String> {
+pub(crate) fn write_picture(img: &DynamicImage, out: &Path, quality: u8) -> Result<(), String> {
     let ext = extension(out);
     let part = part_path(out);
     let result = (|| -> Result<(), String> {

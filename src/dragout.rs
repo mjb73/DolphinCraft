@@ -24,9 +24,13 @@
 //!   (`QueryPointer`), which is enough to follow the drag and to notice the
 //!   release.
 //! * It is X11 only, so a Wayland session needs the window on XWayland — which
-//!   is where the window already goes for a capture, and which KWin bridges to
-//!   Wayland-native programs in both directions. `main` asks for the X11
-//!   backend on Linux for exactly this reason.
+//!   is where the window already goes for a capture. KWin's Xwayland drag bridge
+//!   (`kwin/src/xwayland/dnd.h`) implements "start and end **Wl** native client
+//!   drags (Wl -> Xwl)" — one direction: a Wayland program's drag can be dropped
+//!   on this window, but a drag that starts here can only be received by another
+//!   X11 window. A Wayland-native target (a browser, say) needs the clipboard
+//!   instead; that is what `clipboard.rs` is for. An earlier version of this
+//!   comment claimed the bridge ran both ways, which it does not.
 //!
 //! The XDND protocol itself: <https://www.freedesktop.org/wiki/Specifications/XDND/>
 

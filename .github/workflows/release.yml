@@ -80,9 +80,65 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  windows:
+    name: windows (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+    # A static CRT is not a nicety: the MSVC build imports VCRUNTIME140.dll, which a clean
+    # Windows does not have, and the exe then dies at start with "VCRUNTIME140.dll was not
+    # found". Anything that adds a `target-feature` of its own would drop this one.
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo --version
+          rustc --version
+
+      - name: Build
+        run: cargo build --locked --release
+
+      # Proves the artifact, not the build: an exe that still imports the redistributable
+      # fails on a machine that has never installed Visual Studio.
+      - name: Prove the exe is self-contained
+        shell: pwsh
+        run: |
+          $exe = "target/release/dolphincraft.exe"
+          if (-not (Test-Path $exe)) { throw "no exe at $exe" }
+          & findstr /C:"VCRUNTIME140" $exe
+          if ($LASTEXITCODE -eq 0) { throw "the exe imports VCRUNTIME140.dll" }
+          & findstr /C:"api-ms-win-crt" $exe
+          if ($LASTEXITCODE -eq 0) { throw "the exe imports the Universal CRT DLLs" }
+          Write-Host "the exe carries its own C runtime (findstr found nothing, as expected)"
+          exit 0
+
+      - name: Package the zip
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then
+            VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          fi
+          echo "packaging $VERSION for ${{ matrix.arch }}"
+          sh packaging/windows-zip.sh "$VERSION" "x86_64" target/release/dolphincraft.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-zip-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
   publish:
     name: publish release
-    needs: linux
+    needs: [linux, windows]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     steps:

@@ -202,6 +202,11 @@ pub fn ratio_label(w: u32, h: u32) -> String {
 /// 4K window at 100 % and still sharp when zoomed in.
 pub const BIG_MAX_EDGE: u32 = 4096;
 
+/// Longest edge an **SVG** is rasterised at in the viewer. A vector has no
+/// pixels of its own, so the renderer would happily fill 4096 px for a 24 px
+/// icon — 64 MB of texture for a picture drawn at window size.
+pub const SVG_VIEWER_EDGE: u32 = 2048;
+
 struct BigJob {
     path: PathBuf,
 }
@@ -242,7 +247,7 @@ impl BigCache {
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 };
-                let pixels = match crate::fsutil::decode_picture(&job.path) {
+                let pixels = match crate::fsutil::decode_picture_at(&job.path, SVG_VIEWER_EDGE) {
                     Some(img) => {
                         let (w, h) = (img.width(), img.height());
                         let img = if w.max(h) > BIG_MAX_EDGE {
@@ -798,7 +803,7 @@ impl Pane {
                             let (disp, entry) = (entries[k].0, entries[k].1.clone());
                             let pic_w = wall_pic_width(row, aspects[k]);
                             let card = Vec2::new(pic_w, row.pic_h + caption);
-                            let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
+                            let (rect, resp) = ui.allocate_exact_size(card, Sense::click_and_drag());
                             if self.scroll_to == Some(disp) {
                                 ui.scroll_to_rect(rect, Some(Align::Center));
                             }

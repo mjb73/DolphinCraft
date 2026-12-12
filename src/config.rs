@@ -395,6 +395,19 @@ pub struct Config {
     /// The Shortcuts section of the navigation panel can be folded away.
     #[serde(default = "yes")]
     pub shortcuts_expanded: bool,
+    /// Added feature, asked for by the person: the two halves of the Shortcuts
+    /// list fold on their own — the standard folders the original fixes, and the
+    /// shortcuts this person pinned — so a panel with a dozen pinned places can
+    /// still show the standard rows alone, and vice versa.
+    #[serde(default = "yes")]
+    pub standard_expanded: bool,
+    #[serde(default = "yes")]
+    pub custom_expanded: bool,
+    /// Added feature, asked for by the person: the *Devices* group folds like
+    /// the other groups. It used to be a bare label, so a machine with four
+    /// mounts pushed everything under it off a short panel.
+    #[serde(default = "yes")]
+    pub devices_expanded: bool,
     /// Added feature: the two groups the original's panel shows under Places
     /// and leaves empty on a fresh profile — *Recent Files* and *Recent
     /// Locations*. Each holds rows here: the files the desktop's own recently
@@ -457,6 +470,10 @@ pub struct Config {
     /// Rounded corners on the gallery's thumbnails.
     #[serde(default = "yes")]
     pub gallery_round: bool,
+    /// Added feature: the icon view prints what is inside each folder under its
+    /// tile — the total size, the file count and the sub-folder count.
+    #[serde(default = "yes")]
+    pub folder_info: bool,
     /// Slideshow interval in seconds and whether pictures cross-fade. Kept
     /// between runs so the show starts the way the person left it.
     #[serde(default = "slide_secs")]
@@ -610,6 +627,9 @@ impl Default for Config {
             window_pos: None,
             window_monitor: None,
             shortcuts_expanded: true,
+            standard_expanded: true,
+            custom_expanded: true,
+            devices_expanded: true,
             recent_files_expanded: true,
             recent_locations_expanded: true,
             network_expanded: true,
@@ -627,6 +647,7 @@ impl Default for Config {
             gallery_names: true,
             gallery_dims: false,
             gallery_round: true,
+            folder_info: true,
             slide_secs: crate::gallery::SLIDE_DEFAULT,
             slide_fade: true,
             // The original's factory value is false; this build keeps the slider
@@ -649,10 +670,10 @@ impl Default for Config {
 }
 
 pub fn config_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::fsutil::home_dir().join(".config"));
-    base.join("dolphin-remake").join("config.json")
+    // `$XDG_CONFIG_HOME`, else `%APPDATA%` on Windows, else `~/.config`.
+    crate::platform::config_home()
+        .join("dolphin-remake")
+        .join("config.json")
 }
 
 impl Config {

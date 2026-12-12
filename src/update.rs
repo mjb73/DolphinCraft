@@ -71,6 +71,16 @@ pub fn arch() -> &'static str {
     std::env::consts::ARCH
 }
 
+/// The name this platform's build is published under: a Linux tarball or a
+/// Windows zip, both built by the release workflow from the same tag.
+pub fn asset_name(version: &str) -> String {
+    if cfg!(windows) {
+        format!("dolphincraft-{version}-{}-windows.zip", arch())
+    } else {
+        format!("dolphincraft-{version}-{}-linux.tar.gz", arch())
+    }
+}
+
 /// `v0.1.7` and `0.1.7` both read as `[0, 1, 7]`; a part that is not a number
 /// reads as 0, so a tag with a suffix (`0.2.0-beta`) still compares on its
 /// numbers rather than crashing.
@@ -127,7 +137,7 @@ pub fn parse_release(json: &str) -> Result<Release, String> {
     }
     let notes = v["body"].as_str().unwrap_or("").to_string();
     let page = v["html_url"].as_str().unwrap_or("").to_string();
-    let want = format!("dolphincraft-{version}-{}-linux.tar.gz", arch());
+    let want = asset_name(&version);
     let assets: Vec<Asset> = v["assets"]
         .as_array()
         .map(|list| {
@@ -144,7 +154,10 @@ pub fn parse_release(json: &str) -> Result<Release, String> {
     let tarball = assets
         .iter()
         .find(|a| a.name == want)
-        .ok_or_else(|| format!("release {tag} has no build for {} ({want})", arch()))?;
+        .ok_or_else(|| {
+            let here = if cfg!(windows) { "Windows" } else { "Linux" };
+            format!("release {tag} has no build for {here} {} ({want})", arch())
+        })?;
     let sha = format!("{}.sha256", tarball.name);
     let sha_url = assets.iter().find(|a| a.name == sha).map(|a| a.url.clone());
     Ok(Release {
@@ -234,8 +247,11 @@ pub fn install_archive(tar: &[u8], exe: &Path) -> Result<(), String> {
         cleanup(&work);
         format!("the download could not be saved ({e})")
     })?;
+    // `tar -xzf` is the Linux tarball; Windows has bsdtar, which reads the zip
+    // with the same `tar` and no `z` flag (the format is inside the file).
+    let unzip_flag = if cfg!(windows) { "-xf" } else { "-xzf" };
     let status = Command::new("tar")
-        .arg("-xzf")
+        .arg(unzip_flag)
         .arg(&archive)
         .arg("-C")
         .arg(&work)
@@ -273,10 +289,8 @@ pub fn install_archive(tar: &[u8], exe: &Path) -> Result<(), String> {
         cleanup(&work);
         return Err(format!("the new build could not be put in place ({e})"));
     }
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
-    }
+    // A runnable file on Linux (Windows has no execute bit).
+    crate::platform::set_executable(&staged);
     if let Err(e) = std::fs::rename(&staged, exe) {
         let _ = std::fs::remove_file(&staged);
         cleanup(&work);

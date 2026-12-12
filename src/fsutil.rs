@@ -4,7 +4,8 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -58,8 +59,8 @@ impl Entry {
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| path.display().to_string());
-        let mode = real_md.as_ref().map(|m| m.mode()).unwrap_or(0);
-        let size = real_md.as_ref().map(|m| m.size()).unwrap_or(0);
+        let mode = real_md.as_ref().map(crate::platform::file_mode).unwrap_or(0);
+        let size = real_md.as_ref().map(|m| m.len()).unwrap_or(0);
         let broken = is_symlink && real_md.is_none();
         let kind = kind_for(path, is_dir, mode);
         Entry {
@@ -158,13 +159,149 @@ pub fn kind_of(path: &Path, is_dir: bool, mode: u32) -> Kind {
 /// start bytes" and the file gets no thumbnail and no viewer even though it is
 /// a perfectly good picture. `with_guessed_format` sniffs the file's own header
 /// instead, which is what the person sees when they open it anywhere else.
+///
+/// An SVG is text rather than pixels, so it has no `image` decoder at all; it
+/// falls through to [`decode_svg`], which rasterises it.
 pub fn decode_picture(path: &Path) -> Option<image::DynamicImage> {
-    image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .decode()
+    decode_picture_at(path, SVG_EDGE)
+}
+
+/// [`decode_picture`], rasterising an SVG to at most `svg_edge` pixels along its
+/// longest edge. The tile size is the hint: an icon's own 24 px would be a
+/// smudge at a 256 px zoom, so the SVG is drawn at the size it will be seen at.
+pub fn decode_picture_at(path: &Path, svg_edge: u32) -> Option<image::DynamicImage> {
+    let raster = image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
         .ok()
+        .and_then(|r| r.decode().ok());
+    match raster {
+        Some(img) => Some(img),
+        None => decode_svg(path, svg_edge),
+    }
+}
+
+/// The edge an SVG is rasterised to when the caller has no size of its own.
+pub const SVG_EDGE: u32 = 1024;
+
+/// An SVG is refused above this size rather than read into memory whole.
+const SVG_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Whether a path's name says it is an SVG (either form).
+pub fn is_svg_path(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    ext == "svg" || ext == "svgz"
+}
+
+/// Rasterise an SVG file to a picture, at most `edge` pixels along its longest
+/// edge. `resvg` renders the vector itself, so the result is sharp at the size
+/// it is asked for rather than scaled up from the file's own pixel size.
+pub fn decode_svg(path: &Path, edge: u32) -> Option<image::DynamicImage> {
+    use std::io::Read;
+    let f = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    f.take(SVG_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > SVG_MAX_BYTES {
+        return None;
+    }
+    svg_from_bytes(&bytes, edge)
+}
+
+/// [`decode_svg`] from bytes already in hand — the form the selftest uses.
+pub fn svg_from_bytes(bytes: &[u8], edge: u32) -> Option<image::DynamicImage> {
+    let options = resvg::usvg::Options::default();
+    // The font index is built on the first SVG that actually draws text, which
+    // is nearly none of them: `FontdbResolver::system` loads lazily.
+    let fonts = resvg::usvg::FontdbResolver::system();
+    let resolvers = resvg::usvg::Resolvers {
+        font: &fonts,
+        ..Default::default()
+    };
+    let tree = resvg::usvg::Tree::from_data(bytes, &options, &resolvers).ok()?;
+    let size = tree.size();
+    let (w, h) = (size.width(), size.height());
+    if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+        return None;
+    }
+    // Draw at the size it will be seen at, up or down: a 24 px icon is not
+    // upscaled by the renderer, and a 4000 px poster is not rasterised whole.
+    let scale = edge.max(1) as f32 / w.max(h);
+    let px = ((w * scale).round() as u32).max(1);
+    let py = ((h * scale).round() as u32).max(1);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(px, py)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    // tiny-skia paints premultiplied; egui's `from_rgba_unmultiplied` and the
+    // PNG the preview cache writes both want straight alpha, or a translucent
+    // SVG comes out dark at its faint edges.
+    let mut raw = pixmap.data().to_vec();
+    for p in raw.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a > 0 && a < 255 {
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    image::RgbaImage::from_raw(px, py, raw).map(image::DynamicImage::ImageRgba8)
+}
+
+/// The width and height an SVG declares, read out of its own root tag, for the
+/// tile's shape. `width`/`height` in px (or unitless) first, then the `viewBox`
+/// — a file that gives percentages has no pixel size of its own.
+pub fn svg_dimensions(path: &Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut head = vec![0u8; 4096];
+    let n = f.read(&mut head).ok()?;
+    head.truncate(n);
+    svg_size_of(&String::from_utf8_lossy(&head))
+}
+
+/// [`svg_dimensions`] from text already in hand.
+pub fn svg_size_of(text: &str) -> Option<(u32, u32)> {
+    let start = text.find("<svg")?;
+    let tag = &text[start..];
+    let tag = &tag[..tag.find('>')?];
+    let attr = |name: &str| -> Option<&str> {
+        let at = tag.find(&format!("{name}=\""))? + name.len() + 2;
+        let rest = &tag[at..];
+        Some(&rest[..rest.find('"')?])
+    };
+    let length = |v: &str| -> Option<f32> {
+        let v = v.trim();
+        let num: String = v
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-' || *c == '+')
+            .collect();
+        // A unit other than px is not a pixel count this can promise, so the
+        // viewBox is the better answer.
+        let unit = &v[num.len()..];
+        if !matches!(unit.trim(), "" | "px") {
+            return None;
+        }
+        num.parse::<f32>().ok().filter(|n| *n > 0.0)
+    };
+    if let (Some(w), Some(h)) = (attr("width").and_then(length), attr("height").and_then(length)) {
+        return Some((w.round().max(1.0) as u32, h.round().max(1.0) as u32));
+    }
+    let view = attr("viewBox")?;
+    let parts: Vec<f32> = view
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f32>().ok())
+        .collect();
+    if parts.len() == 4 && parts[2] > 0.0 && parts[3] > 0.0 {
+        return Some((parts[2].round() as u32, parts[3].round() as u32));
+    }
+    None
 }
 
 /// Whether a file's first bytes name a video container, whatever its name says.
@@ -216,8 +353,8 @@ fn kind_for(path: &Path, is_dir: bool, mode: u32) -> Kind {
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     let image = [
-        "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "svg", "ico", "heic", "avif",
-        "xpm", "ppm",
+        "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "svg", "svgz", "ico", "heic",
+        "avif", "xpm", "ppm",
     ];
     let audio = ["mp3", "flac", "ogg", "oga", "wav", "m4a", "aac", "opus", "wma", "mid"];
     let archive = [
@@ -412,7 +549,7 @@ pub fn size_dialect() -> u8 {
     })
 }
 
-fn grouped(value: u64) -> String {
+pub(crate) fn grouped(value: u64) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, ch) in digits.chars().enumerate() {
@@ -495,89 +632,31 @@ pub fn octal_permissions(mode: u32) -> String {
 }
 
 pub fn user_name(uid: u32) -> String {
-    unsafe {
-        let pw = libc::getpwuid(uid);
-        if pw.is_null() {
-            return uid.to_string();
-        }
-        let name = (*pw).pw_name;
-        if name.is_null() {
-            return uid.to_string();
-        }
-        std::ffi::CStr::from_ptr(name)
-            .to_string_lossy()
-            .to_string()
-    }
+    crate::platform::user_name(uid)
 }
 
 pub fn group_name(gid: u32) -> String {
-    unsafe {
-        let gr = libc::getgrgid(gid);
-        if gr.is_null() {
-            return gid.to_string();
-        }
-        let name = (*gr).gr_name;
-        if name.is_null() {
-            return gid.to_string();
-        }
-        std::ffi::CStr::from_ptr(name)
-            .to_string_lossy()
-            .to_string()
-    }
+    crate::platform::group_name(gid)
 }
 
 /// (free bytes, total bytes) for the filesystem holding `path`.
 pub fn free_space(path: &Path) -> Option<(u64, u64)> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
-    unsafe {
-        let mut st: libc::statvfs = std::mem::zeroed();
-        if libc::statvfs(c.as_ptr(), &mut st) != 0 {
-            return None;
-        }
-        let block = st.f_frsize as u64;
-        Some((st.f_bavail as u64 * block, st.f_blocks as u64 * block))
-    }
+    crate::platform::free_space(path)
 }
 
 pub fn mounted_devices() -> Vec<(String, PathBuf)> {
-    let mut by_device: std::collections::BTreeMap<String, PathBuf> =
-        std::collections::BTreeMap::new();
-    if let Ok(text) = fs::read_to_string("/proc/mounts") {
-        for line in text.lines() {
-            let mut parts = line.split_whitespace();
-            let Some(source) = parts.next() else { continue };
-            let Some(mount) = parts.next() else { continue };
-            if !source.starts_with("/dev/") || source.starts_with("/dev/loop") {
-                continue;
-            }
-            let mount = mount.replace("\\040", " ");
-            if mount.contains("/snap") || mount.contains("/var/lib/") {
-                continue;
-            }
-            let path = PathBuf::from(&mount);
-            if !path.is_dir() {
-                continue;
-            }
-            // One entry per device: prefer the shortest mount point, like the
-            // Devices section of the original places panel.
-            by_device
-                .entry(source.to_string())
-                .and_modify(|existing| {
-                    if mount.len() < existing.as_os_str().len() {
-                        *existing = path.clone();
-                    }
-                })
-                .or_insert(path);
-        }
-    }
-    let mut out: Vec<(String, PathBuf)> = by_device
-        .into_values()
-        .map(|path| {
+    // Which disks exist is the platform's answer (platform.rs); the label a
+    // person reads is this one's.
+    let mut out: Vec<(String, PathBuf)> = crate::platform::mounts()
+        .into_iter()
+        .map(|(_source, path)| {
             let label = match path.to_string_lossy().as_ref() {
                 "/" => "File System".to_string(),
-                other => other.rsplit('/').next().unwrap_or(other).to_string(),
+                // `C:\` is already the name a person uses on Windows.
+                other if other.len() == 3 && other.ends_with(":\\") => {
+                    other.trim_end_matches("\\").to_string()
+                }
+                other => other.rsplit(['/', '\\']).next().unwrap_or(other).to_string(),
             };
             (label, path)
         })
@@ -587,7 +666,7 @@ pub fn mounted_devices() -> Vec<(String, PathBuf)> {
 }
 
 pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    crate::platform::home().unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// The filesystem types that mean "this folder came off the network". The list
@@ -608,19 +687,8 @@ const NETWORK_FS: &[&str] = &[
 /// `/run/user/<uid>/gvfs` for shares opened through the desktop's own file
 /// choosers. The second is a folder of folders, each named after the share.
 pub fn network_places() -> Vec<(String, PathBuf)> {
-    let mut out: Vec<(String, PathBuf)> = Vec::new();
-    if let Ok(text) = fs::read_to_string("/proc/mounts") {
-        for (label, path) in parse_network_mounts(&text) {
-            if path.is_dir() {
-                out.push((label, path));
-            }
-        }
-    }
-    for (label, path) in gvfs_places(&gvfs_root()) {
-        out.push((label, path));
-    }
-    out.dedup_by(|a, b| a.1 == b.1);
-    out
+    // platform.rs knows where the network mounts are kept on this system.
+    crate::platform::network_places()
 }
 
 /// The `/proc/mounts` half, split out so the rule can be checked on sample text.
@@ -661,11 +729,6 @@ pub fn gvfs_places(root: &Path) -> Vec<(String, PathBuf)> {
         .collect();
     out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
     out
-}
-
-fn gvfs_root() -> PathBuf {
-    let uid = unsafe { libc::getuid() };
-    PathBuf::from(format!("/run/user/{uid}/gvfs"))
 }
 
 /// A GIO mount's folder name carries its parameters: `sftp:host=nas,user=me`,
@@ -729,16 +792,20 @@ pub fn tidy_path(path: &Path) -> PathBuf {
     if !path.is_absolute() {
         return path.to_path_buf();
     }
-    let mut out = PathBuf::from("/");
+    // The prefix is kept: building from `/` alone turned `C:\Users\me` into
+    // `\Users\me`, a path relative to whatever drive the process last used, and
+    // every folder opened through the location bar or a shortcut then listed
+    // nothing.
+    let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
-            Component::RootDir | Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
             Component::ParentDir => {
                 // `/..` is still `/`; anything else steps back one name.
                 out.pop();
             }
             Component::Normal(name) => out.push(name),
-            Component::Prefix(_) => {}
         }
     }
     out
@@ -826,7 +893,7 @@ fn copy_any(src: &Path, dst: &Path) -> std::io::Result<()> {
     let ft = md.file_type();
     if ft.is_symlink() {
         let link = fs::read_link(src)?;
-        std::os::unix::fs::symlink(link, dst)?;
+        crate::platform::symlink(&link, dst, md.is_dir())?;
     } else if ft.is_dir() {
         fs::create_dir_all(dst)?;
         for item in fs::read_dir(src)? {
@@ -839,7 +906,15 @@ fn copy_any(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Put files in the Trash, whichever Trash the system has: the desktop's own
+/// on Linux (freedesktop spec), the Recycle Bin on Windows.
 pub fn move_to_trash(paths: &[PathBuf]) -> Result<usize, String> {
+    crate::platform::move_to_trash(paths)
+}
+
+/// The freedesktop Trash: `Trash/files` holds the item, `Trash/info` the
+/// `.trashinfo` record a restore reads back.
+pub fn move_to_trash_freedesktop(paths: &[PathBuf]) -> Result<usize, String> {
     let root = trash_root();
     let files = root.join("files");
     let info = root.join("info");
@@ -1110,30 +1185,11 @@ pub fn now_secs() -> u64 {
 }
 
 pub fn open_with_default(path: &Path) {
-    let _ = std::process::Command::new("xdg-open")
-        .arg(path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    crate::platform::open_with_default(path);
 }
 
 pub fn open_terminal(path: &Path) {
-    for term in ["konsole", "x-terminal-emulator", "gnome-terminal", "alacritty", "xterm"] {
-        let mut cmd = std::process::Command::new(term);
-        if term == "konsole" {
-            cmd.arg("--workdir").arg(path);
-        } else if term == "gnome-terminal" {
-            cmd.arg("--working-directory").arg(path);
-        }
-        if cmd
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .is_ok()
-        {
-            return;
-        }
-    }
+    crate::platform::open_terminal(path);
 }
 
 /// Where the desktop keeps its list of recently used files: the freedesktop

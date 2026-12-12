@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use crate::fsutil;
 use crate::theme;
 use crate::findtext;
+use crate::audioconvert;
+use crate::imagejoin;
 use crate::imageresize;
 use crate::search::{self, DupScan, SearchFilters, SearchSession};
 
@@ -26,6 +28,14 @@ impl Report {
                 println!("FAIL  {name}: {e}");
             }
         }
+    }
+
+    /// A check that does not apply to this system. It is printed so the run
+    /// says what it did not cover, and it is not a failure: the freedesktop
+    /// Trash and the `.desktop` catalog are Linux's, and a Windows build that
+    /// failed on their absence would never ship.
+    fn skip(&mut self, name: &str, why: &str) {
+        println!("SKIP  {name}  ({why})");
     }
 }
 
@@ -555,6 +565,14 @@ pub fn run() -> i32 {
         })(),
     );
 
+    // The catalog is the desktop's own `.desktop` entries; Windows has none, so
+    // this whole group is skipped there and says so.
+    #[cfg(windows)]
+    r.skip(
+        "the settings decide which document types New offers, and start with none",
+        "there is no .desktop catalog on Windows",
+    );
+    #[cfg(unix)]
     r.check(
         "the settings decide which document types New offers, and start with none",
         (|| {
@@ -795,6 +813,9 @@ pub fn run() -> i32 {
     std::env::set_var("HOME", &home);
     let trashed = base.join("trash-me.txt");
     let _ = write(&trashed, b"please come back");
+    #[cfg(windows)]
+    r.skip("move to trash writes a freedesktop record and restores", "Windows has the Recycle Bin, not a Trash folder");
+    #[cfg(unix)]
     r.check(
         "move to trash writes a freedesktop record and restores",
         (|| {
@@ -839,6 +860,9 @@ pub fn run() -> i32 {
     );
 
     // ---- the person's rule: a mark and a press of Delete is the whole action
+    #[cfg(windows)]
+    r.skip("a marked picture goes to the Trash at once, and Undo puts it back", "Windows has the Recycle Bin, not a Trash folder");
+    #[cfg(unix)]
     r.check(
         "a marked picture goes to the Trash at once, and Undo puts it back",
         (|| {
@@ -948,6 +972,9 @@ pub fn run() -> i32 {
             Ok("\"Delete Permanently\" and \"Empty Trash\", nothing pending".into())
         })(),
     );
+    #[cfg(windows)]
+    r.skip("emptying the Trash leaves both of its folders empty", "Windows has the Recycle Bin, not a Trash folder");
+    #[cfg(unix)]
     r.check(
         "emptying the Trash leaves both of its folders empty",
         (|| {
@@ -1059,6 +1086,31 @@ pub fn run() -> i32 {
         "the location bar shows the folder itself, not a path with dots in it",
         (|| {
             use crate::fsutil::tidy_path;
+            // A check that does not apply to this system is reported, not run:
+            // the freedesktop Trash, the `.desktop` catalog and a tarball
+            // install have no Windows counterpart to test.
+            if cfg!(windows) {
+                let p = tidy_path(std::path::Path::new(r"C:\Users\me\docs\..\docs\notes"));
+                if p != std::path::Path::new(r"C:\Users\me\docs\notes") {
+                    return Err(format!("the dotted path became {}", p.display()));
+                }
+                let p = tidy_path(std::path::Path::new(r"C:\Users\\me\.\notes\"));
+                if p != std::path::Path::new(r"C:\Users\me\notes") {
+                    return Err(format!("the plain path became {}", p.display()));
+                }
+                // Dropping the drive prefix is what broke every folder opened
+                // through the bar: a path without it is relative to whichever
+                // drive the process last used.
+                let p = tidy_path(std::path::Path::new(r"C:\Users\me"));
+                if p != std::path::Path::new(r"C:\Users\me") {
+                    return Err(format!("the drive was dropped: {}", p.display()));
+                }
+                let virtual_place = tidy_path(std::path::Path::new("trash:/"));
+                if virtual_place != std::path::Path::new("trash:/") {
+                    return Err("a virtual location was rewritten".into());
+                }
+                return Ok(format!("{} kept its drive; trash:/ kept", p.display()));
+            }
             let p = tidy_path(std::path::Path::new("/usr/share/../lib"));
             if p != std::path::Path::new("/usr/lib") {
                 return Err(format!("/usr/share/../lib became {}", p.display()));
@@ -1207,6 +1259,78 @@ pub fn run() -> i32 {
     );
 
     r.check(
+        "a preview is not served after the name comes to hold another picture",
+        (|| {
+            use crate::search::ThumbCache;
+            // The reported bug: delete `a.png`, rename `b.png` to `a.png`, and
+            // the view showed the deleted picture under the new name — the cache
+            // answered by path alone. Same path, different bytes, so the cached
+            // 240×120 picture must not be handed back for an 80×80 one.
+            let dir = base.join("thumbs/rename");
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let first = dir.join("a.png");
+            let second = dir.join("b.png");
+            image::RgbaImage::from_pixel(240, 120, image::Rgba([200, 40, 40, 255]))
+                .save(&first)
+                .map_err(|e| e.to_string())?;
+            image::RgbaImage::from_pixel(80, 80, image::Rgba([40, 200, 40, 255]))
+                .save(&second)
+                .map_err(|e| e.to_string())?;
+
+            let ctx = eframe::egui::Context::default();
+            let mut cache = ThumbCache::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut before = (0usize, 0usize);
+            loop {
+                if let Some(tex) = cache.get(&ctx, &first, 64) {
+                    before = (tex.size()[0], tex.size()[1]);
+                    break;
+                }
+                if Instant::now() > deadline {
+                    return Err("the first picture never drew a thumbnail".into());
+                }
+                cache.poll(&ctx);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if cache.aspect(&first) != 2.0 {
+                return Err("the first picture's shape was not 240×120".into());
+            }
+            // Delete it and put the other one under the same name, which is what
+            // a rename over a deleted file's name does.
+            fs::remove_file(&first).map_err(|e| e.to_string())?;
+            std::thread::sleep(Duration::from_millis(20));
+            fs::rename(&second, &first).map_err(|e| e.to_string())?;
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(tex) = cache.get(&ctx, &first, 64) {
+                    let now = (tex.size()[0], tex.size()[1]);
+                    if now != before {
+                        if now != (64, 64) {
+                            return Err(format!("the new picture drew {}×{}", now.0, now.1));
+                        }
+                        if cache.aspect(&first) != 1.0 {
+                            return Err("the shape still answered for the deleted picture".into());
+                        }
+                        return Ok(format!(
+                            "{}×{} became {}×{} under the same name",
+                            before.0, before.1, now.0, now.1
+                        ));
+                    }
+                }
+                if Instant::now() > deadline {
+                    return Err(format!(
+                        "the deleted picture is still drawn ({}×{}) under the new name",
+                        before.0, before.1
+                    ));
+                }
+                cache.poll(&ctx);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        })(),
+    );
+
+    r.check(
         "a picture named .jpg that is really a PNG still gets a preview",
         (|| {
             use crate::search::ThumbCache;
@@ -1249,6 +1373,80 @@ pub fn run() -> i32 {
             }
         })(),
     );
+
+    r.check(
+        "an SVG draws a preview of itself, at the size it will be seen at",
+        (|| {
+            use crate::search::ThumbCache;
+            let dir = base.join("svg");
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            // A 120 × 60 plate, filled red: the aspect and the colour are both
+            // unmistakable, so "it drew something" is not enough to pass.
+            let plate = dir.join("plate.svg");
+            fs::write(
+                &plate,
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60"><rect width="120" height="60" fill="#ff0000"/></svg>"##,
+            )
+            .map_err(|e| e.to_string())?;
+            let img = crate::fsutil::decode_picture(&plate)
+                .ok_or("the SVG was not rasterised at all")?;
+            let (w, h) = (img.width(), img.height());
+            // The default render is SVG_EDGE along the longest edge, not the
+            // file's own 120 px: that is what makes a zoomed tile sharp.
+            if w != crate::fsutil::SVG_EDGE || h != crate::fsutil::SVG_EDGE / 2 {
+                return Err(format!("a 120×60 SVG drew {w}×{h}"));
+            }
+            let px = img.to_rgba8().get_pixel(w / 2, h / 2).0;
+            if px[0] < 240 || px[1] > 16 || px[3] < 250 {
+                return Err(format!("the fill came back {px:?}"));
+            }
+            let ctx = eframe::egui::Context::default();
+            let mut cache = ThumbCache::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(tex) = cache.get(&ctx, &plate, 64) {
+                    let (tw, th) = (tex.size()[0], tex.size()[1]);
+                    // 64 px across, and half that down: the tile keeps the
+                    // vector's shape instead of the square a video gets.
+                    if tw != 64 || th != 32 {
+                        return Err(format!("the tile drew {tw}×{th}, not 64×32"));
+                    }
+                    return Ok(format!("120×60 SVG rasterised to {w}×{h} and tiled {tw}×{th}"));
+                }
+                if Instant::now() > deadline {
+                    return Err("no thumbnail arrived for an SVG".into());
+                }
+                cache.poll(&ctx);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        })(),
+    );
+
+    r.check(
+        "an SVG's shape comes from its own root tag",
+        (|| {
+            // `width`/`height` first, then the viewBox for a file that gives
+            // percentages — the tile would otherwise be laid out square.
+            let sized = crate::fsutil::svg_size_of(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="150"></svg>"#,
+            );
+            if sized != Some((300, 150)) {
+                return Err(format!("width/height read as {sized:?}"));
+            }
+            let boxed = crate::fsutil::svg_size_of(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0,0,64,48"></svg>"#,
+            );
+            if boxed != Some((64, 48)) {
+                return Err(format!("the viewBox read as {boxed:?}"));
+            }
+            let bad = crate::fsutil::svg_size_of(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10cm" height="5cm"></svg>"#);
+            if bad.is_some() {
+                return Err(format!("a centimetre was taken as a pixel ({bad:?})"));
+            }
+            Ok("300×150, a 64×48 viewBox, and no answer for centimetres".to_string())
+        })(),
+    );
+
 
     r.check(
         "another program's Show in folder request becomes a path",
@@ -1589,23 +1787,44 @@ pub fn run() -> i32 {
         (|| {
             // The shape GitHub answers with, cut down to what is read: tag, body,
             // page and the asset list with its download URLs.
-            let json = r###"{
+            // The release carries a build for every platform, and the check
+            // asks for this one's: a Windows run must not be refused because
+            // the fixture only named the Linux archive.
+            let linux = |arch: &str| format!("dolphincraft-0.1.10-{arch}-linux.tar.gz");
+            let windows = |arch: &str| format!("dolphincraft-0.1.10-{arch}-windows.zip");
+            let assets = [
+                linux(&crate::update::arch()),
+                windows(&crate::update::arch()),
+                linux("aarch64"),
+            ];
+            let listed: Vec<String> = assets
+                .iter()
+                .flat_map(|name| {
+                    [
+                        format!(
+                            "{{\"name\": \"{name}\", \"browser_download_url\": \"https://example.invalid/{name}\"}}"
+                        ),
+                        format!(
+                            "{{\"name\": \"{name}.sha256\", \"browser_download_url\": \"https://example.invalid/{name}.sha256\"}}"
+                        ),
+                    ]
+                })
+                .collect();
+            let json = format!(
+                r###"{{
                 "tag_name": "v0.1.10",
                 "html_url": "https://github.com/mjb73/DolphinCraft/releases/tag/v0.1.10",
                 "body": "## What's new in 0.1.10\n\nThe type column, and the type on the page.",
-                "assets": [
-                    {"name": "dolphincraft-0.1.10-x86_64-linux.tar.gz", "browser_download_url": "https://example.invalid/dolphincraft-0.1.10-x86_64-linux.tar.gz"},
-                    {"name": "dolphincraft-0.1.10-x86_64-linux.tar.gz.sha256", "browser_download_url": "https://example.invalid/dolphincraft-0.1.10-x86_64-linux.tar.gz.sha256"},
-                    {"name": "dolphincraft-0.1.10-aarch64-linux.tar.gz", "browser_download_url": "https://example.invalid/dolphincraft-0.1.10-aarch64-linux.tar.gz"},
-                    {"name": "dolphincraft-0.1.10-aarch64-linux.tar.gz.sha256", "browser_download_url": "https://example.invalid/dolphincraft-0.1.10-aarch64-linux.tar.gz.sha256"}
-                ]
-            }"###;
-            let rel = crate::update::parse_release(json)
+                "assets": [{}]
+            }}"###,
+                listed.join(",")
+            );
+            let rel = crate::update::parse_release(&json)
                 .map_err(|e| format!("a real reply was refused: {e}"))?;
             if rel.version != "0.1.10" {
                 return Err(format!("the tag read as {}", rel.version));
             }
-            let want = format!("dolphincraft-0.1.10-{}-linux.tar.gz", crate::update::arch());
+            let want = crate::update::asset_name("0.1.10");
             if rel.tarball != want {
                 return Err(format!("it picked {} instead of {want}", rel.tarball));
             }
@@ -1648,9 +1867,13 @@ pub fn run() -> i32 {
         })(),
     );
 
+    #[cfg(windows)]
+    r.skip("an update installs from the release archive and leaves no staging file", "a Windows build cannot replace the exe it is running from, so it offers the release page");
+    #[cfg(unix)]
     r.check(
         "an update installs from the release archive and leaves no staging file",
         (|| {
+            #[cfg(unix)]
             use std::os::unix::fs::PermissionsExt;
             let root = base.join("updateinstall");
             let member = "dolphincraft-9.9.9-x86_64-linux";
@@ -1683,6 +1906,7 @@ pub fn run() -> i32 {
             std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
             let exe = bin.join("dolphincraft");
             std::fs::write(&exe, b"OLD BUILD\n").map_err(|e| e.to_string())?;
+            #[cfg(unix)]
             std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))
                 .map_err(|e| e.to_string())?;
             crate::update::install_archive(&bytes, &exe)?;
@@ -1690,10 +1914,17 @@ pub fn run() -> i32 {
             if now != "NEW BUILD\n" {
                 return Err(format!("the installed build reads {now:?}"));
             }
-            let mode = std::fs::metadata(&exe).map_err(|e| e.to_string())?.permissions().mode();
-            if mode & 0o111 == 0 {
-                return Err("the installed build is not executable".into());
-            }
+            // The mode is only knowable on unix; the report says what holds.
+            #[cfg(unix)]
+            let how = {
+                let mode = std::fs::metadata(&exe).map_err(|e| e.to_string())?.permissions().mode();
+                if mode & 0o111 == 0 {
+                    return Err("the installed build is not executable".into());
+                }
+                format!("{mode:o}")
+            };
+            #[cfg(not(unix))]
+            let how = "no mode bits".to_string();
             if bin.join("dolphincraft.new").exists() {
                 return Err("the staging file was left behind".into());
             }
@@ -1704,7 +1935,7 @@ pub fn run() -> i32 {
             if crate::update::sha256_hex(&tampered) == hex {
                 return Err("a changed archive kept its checksum".into());
             }
-            Ok(format!("{member} installed, {mode:o}, no .new left"))
+            Ok(format!("{member} installed, {how}, no .new left"))
         })(),
     );
 
@@ -2176,8 +2407,11 @@ pub fn run() -> i32 {
                             let mut thumbs = ThumbCache::new();
                             let clip = Clipboard::new();
                             let mut reqs: Vec<Request> = Vec::new();
+                            let mut folderinfo = crate::folderstat::FolderInfo::new();
                             let mut vctx = crate::views::ViewCtx {
                                 thumbs: &mut thumbs,
+                                folderinfo: &mut folderinfo,
+                                folder_info: true,
                                 clipboard: &clip,
                                 reqs: &mut reqs,
                                 split: false,
@@ -3459,8 +3693,11 @@ pub fn run() -> i32 {
                                 let mut thumbs = ThumbCache::new();
                                 let clip = Clipboard::new();
                                 let mut reqs: Vec<Request> = Vec::new();
+                                let mut folderinfo = crate::folderstat::FolderInfo::new();
                                 let mut vctx = crate::views::ViewCtx {
                                     thumbs: &mut thumbs,
+                                folderinfo: &mut folderinfo,
+                                folder_info: true,
                                     clipboard: &clip,
                                     reqs: &mut reqs,
                                     split: false,
@@ -4397,8 +4634,11 @@ pub fn run() -> i32 {
                             let mut thumbs = ThumbCache::new();
                             let clip = Clipboard::new();
                             let mut reqs: Vec<Request> = Vec::new();
+                            let mut folderinfo = crate::folderstat::FolderInfo::new();
                             let mut vctx = crate::views::ViewCtx {
                                 thumbs: &mut thumbs,
+                                folderinfo: &mut folderinfo,
+                                folder_info: true,
                                 clipboard: &clip,
                                 reqs: &mut reqs,
                                 split: false,
@@ -4456,8 +4696,11 @@ pub fn run() -> i32 {
                         let mut thumbs = ThumbCache::new();
                         let clip = Clipboard::new();
                         let mut reqs: Vec<Request> = Vec::new();
+                        let mut folderinfo = crate::folderstat::FolderInfo::new();
                         let mut vctx = crate::views::ViewCtx {
                             thumbs: &mut thumbs,
+                                folderinfo: &mut folderinfo,
+                                folder_info: true,
                             clipboard: &clip,
                             reqs: &mut reqs,
                             split: false,
@@ -5123,6 +5366,9 @@ pub fn run() -> i32 {
     // *Recent Files* is read from the desktop's own `recently-used.xbel`, the
     // same list KIO's `recentlyused:` worker (0x1bf92a in libdolphinprivate)
     // sorts by: last visited wins, folders and things that are gone stay out.
+    #[cfg(windows)]
+    r.skip("recent files come newest visit first, without folders or files that have gone", "the recent list is the freedesktop recently-used.xbel");
+    #[cfg(unix)]
     r.check(
         "recent files come newest visit first, without folders or files that have gone",
         (|| {
@@ -5939,6 +6185,90 @@ pub fn run() -> i32 {
         })(),
     );
 
+    // ---- dragging an item onto a folder in the same view ------------------
+    // Added feature, asked for: the drop names the folder row under the pointer
+    // and nothing else, refuses a folder that is itself carried (or inside one
+    // that is), and the move it asks for really lands the file.
+    r.check(
+        "a dragged item is let go onto a folder row and into no other row",
+        (|| {
+            use crate::copymove::{plan, run, Mode};
+            use crate::state::{DragPickup, Pane};
+            let root = base.join("dropping");
+            let target = root.join("target");
+            let carried = root.join("carried");
+            fs::create_dir_all(target.join("deeper")).map_err(|e| e.to_string())?;
+            fs::create_dir_all(&carried).map_err(|e| e.to_string())?;
+            let file = root.join("note.txt");
+            fs::write(&file, b"hello").map_err(|e| e.to_string())?;
+            let mut pane = Pane::new(7, root.clone());
+            // Every row of the pane this frame drew, 40 px apart from y = 100.
+            pane.row_hits = (0..pane.display_entries().len())
+                .map(|i| {
+                    (
+                        i,
+                        egui::Rect::from_min_size(
+                            egui::pos2(0.0, 100.0 + 40.0 * i as f32),
+                            egui::vec2(300.0, 40.0),
+                        ),
+                    )
+                })
+                .collect();
+            let row_of = |pane: &Pane, name: &str| {
+                pane.display_entries()
+                    .iter()
+                    .position(|e| e.name == name)
+                    .ok_or_else(|| format!("{name} is not in the listing"))
+            };
+            let y_of = |i: usize| 100.0 + 40.0 * i as f32 + 20.0;
+            pane.drag = Some(DragPickup {
+                from: 0,
+                paths: vec![file.clone()],
+                kind: crate::fsutil::Kind::Text,
+                over: None,
+            });
+            let at_target = egui::pos2(40.0, y_of(row_of(&pane, "target")?));
+            if pane.drop_target(at_target) != row_of(&pane, "target").ok() {
+                return Err("the folder row under the pointer was not named as the drop".into());
+            }
+            let at_file = egui::pos2(40.0, y_of(row_of(&pane, "note.txt")?));
+            if pane.drop_target(at_file).is_some() {
+                return Err("a file row was offered as a place to drop into".into());
+            }
+            pane.drag = Some(DragPickup {
+                from: 0,
+                paths: vec![target.clone()],
+                kind: crate::fsutil::Kind::Folder,
+                over: None,
+            });
+            if pane.drop_target(at_target).is_some() {
+                return Err("a folder was offered as the place its own self would go".into());
+            }
+            pane.drag = Some(DragPickup {
+                from: 0,
+                paths: vec![root.clone()],
+                kind: crate::fsutil::Kind::Folder,
+                over: None,
+            });
+            if pane.drop_target(at_target).is_some() {
+                return Err("a folder inside the carried one was offered as a place to drop".into());
+            }
+            // The move the drop asks for really lands the file.
+            pane.drag = Some(DragPickup {
+                from: 0,
+                paths: vec![file.clone()],
+                kind: crate::fsutil::Kind::Text,
+                over: None,
+            });
+            let dest = target.clone();
+            let run_move = run(&plan(&dest, &[file.clone()]), Mode::Move);
+            if run_move.done != 1 || file.exists() || !dest.join("note.txt").exists() {
+                return Err("the drop moved nothing into the folder".into());
+            }
+            Ok("the row under the pointer is the folder, a file row takes nothing, and the file moved in".into())
+        })(),
+    );
+
     // ---- the Remote group reads what is actually mounted -----------------
     r.check(
         "the Network group lists mounted shares and nothing else",
@@ -6096,7 +6426,10 @@ me@host:/data /home/me/data fuse.sshfs rw 0 0
     let _ = write(&walk_root.join("b.bin"), b"0123456789");
     let _ = write(&walk_root.join(".cache/c.txt"), b"ccc");
     let _ = write(&walk_root.join("deep/d.txt"), b"ddddd");
-    let _ = std::os::unix::fs::symlink(&base, walk_root.join("link"));
+    // A link here, so the walk has one to refuse to follow; the platform call
+    // is the one the app uses (Windows needs a privilege, so the expectations
+    // below say what the walk should find with or without it).
+    let linked = crate::platform::symlink(&base, &walk_root.join("link"), true).is_ok();
     r.check(
         "the disk-usage walk counts hidden files, never follows a link, and sums the rest",
         (|| {
@@ -6119,21 +6452,29 @@ me@host:/data /home/me/data fuse.sshfs rw 0 0
                 &mut on_child,
                 &mut on_progress,
             );
-            // The link is counted at its own entry size (the length of the path
-            // it points at), never as the tree behind it.
-            let link_len = base.to_string_lossy().len() as u64;
+            // The link is counted at its own entry size, never as the tree
+            // behind it. That size is the path's length on Linux and 0 for a
+            // Windows reparse point, so it is read from the entry itself.
+            let link_len = match std::fs::symlink_metadata(walk_root.join("link")) {
+                Ok(md) if linked => md.len(),
+                _ => 0,
+            };
             let want = 4 + 10 + 3 + 5 + link_len;
             if totals.bytes != want {
                 return Err(format!("the walk added up {} bytes, wanted {}", totals.bytes, want));
             }
-            if totals.dirs != 3 || totals.files != 5 {
+            let want_files = if linked { 5 } else { 4 };
+            if totals.dirs != 3 || totals.files != want_files {
                 return Err(format!(
-                    "the walk found {} folder(s) and {} file(s), wanted 3 and 5",
-                    totals.dirs, totals.files
+                    "the walk found {} folder(s) and {} file(s), wanted 3 and {}",
+                    totals.dirs, totals.files, want_files
                 ));
             }
-            if children != 5 {
-                return Err(format!("{children} row(s) reached the list, wanted 5"));
+            let want_children = if linked { 5 } else { 4 };
+            if children != want_children {
+                return Err(format!(
+                    "{children} row(s) reached the list, wanted {want_children}"
+                ));
             }
             let rows = tree.get(&walk_root).cloned().unwrap_or_default();
             let sizes: Vec<u64> = rows.iter().map(|r| r.size).collect();
@@ -6774,6 +7115,387 @@ me@host:/data /home/me/data fuse.sshfs rw 0 0
             Ok(format!("320×240 → {}×{} ({mp:.2} MP)", made.width(), made.height()))
         })(),
     );
+    // ---- the Join Images row: pictures side by side, one new file -----------
+    let join_root = base.join("join");
+    let left = join_root.join("left.png");
+    let right = join_root.join("right.png");
+    make_picture(&left, 400, 300);
+    make_picture(&right, 300, 500);
+    r.check(
+        "the marked pictures are laid out left to right, each brought to the tallest's height",
+        (|| {
+            let plan = imagejoin::plan(
+                &[left.clone(), right.clone()],
+                imagejoin::Direction::Horizontal,
+            )?;
+            if plan.size != (967, 500) {
+                return Err(format!(
+                    "the canvas is {}×{}, not 400·500/300 + 300 by the tallest 500",
+                    plan.size.0, plan.size.1
+                ));
+            }
+            if plan.pieces[0].to != (667, 500) {
+                return Err(format!(
+                    "the 400×300 picture is drawn {}×{}, not 667×500",
+                    plan.pieces[0].to.0, plan.pieces[0].to.1
+                ));
+            }
+            if plan.pieces[1].to != (300, 500) {
+                return Err(format!(
+                    "the 300×500 picture is drawn {}×{}, not its own 300×500",
+                    plan.pieces[1].to.0, plan.pieces[1].to.1
+                ));
+            }
+            if plan.pieces[0].at != (0, 0) {
+                return Err(format!(
+                    "the first picture sits at {:?}, not the top left",
+                    plan.pieces[0].at
+                ));
+            }
+            if plan.pieces[1].at != (667, 0) {
+                return Err(format!(
+                    "the second picture sits at {:?}, not at x = 667",
+                    plan.pieces[1].at
+                ));
+            }
+            let want = join_root.join("left-joined.png");
+            if plan.out != want {
+                return Err(format!("the joined copy was to be {}", plan.out.display()));
+            }
+            Ok(format!(
+                "{}×{}, 400×300 drawn at {}×{} and 300×500 kept",
+                plan.size.0, plan.size.1, plan.pieces[0].to.0, plan.pieces[0].to.1
+            ))
+        })(),
+    );
+    r.check(
+        "the joined picture is written beside the first, at the size planned",
+        (|| {
+            let out = imagejoin::join(&[left.clone(), right.clone()], imagejoin::Direction::Horizontal)?;
+            let want = join_root.join("left-joined.png");
+            if out != want {
+                return Err(format!("the join answered {}", out.display()));
+            }
+            let made = image::open(&want).map_err(|e| format!("the joined picture does not open: {e}"))?;
+            if (made.width(), made.height()) != (967, 500) {
+                return Err(format!("the joined picture is {}×{}", made.width(), made.height()));
+            }
+            let px = made.to_rgba8();
+            // Every picture carries the blue 128 of the fixture everywhere (the
+            // red/green gradient moves along each band), so a white pixel in the
+            // band — blue 255 — is a gap that should not be there.
+            let is_picture = |x: u32, y: u32| px.get_pixel(x, y)[2] == 128;
+            for (x, label) in [(0u32, "the first picture's corner"), (666, "the seam"), (966, "the far edge")] {
+                if !is_picture(x, 0) || !is_picture(x, 499) {
+                    return Err(format!("{label} at x = {x} is not picture"));
+                }
+            }
+            Ok(format!(
+                "967×500, the band filled edge to edge, {} bytes",
+                fs::metadata(&want).map(|m| m.len()).unwrap_or(0)
+            ))
+        })(),
+    );
+    r.check(
+        "a second join steps aside instead of overwriting the first",
+        (|| {
+            let out = imagejoin::join(&[left.clone(), right.clone()], imagejoin::Direction::Horizontal)?;
+            let want = join_root.join("left-joined (1).png");
+            if out != want {
+                return Err(format!("the second join was to be {}", out.display()));
+            }
+            for p in [join_root.join("left-joined.png"), want.clone()] {
+                if image::open(&p).is_err() {
+                    return Err(format!("{} does not open", p.display()));
+                }
+            }
+            Ok("left-joined (1).png, both kept".to_string())
+        })(),
+    );
+    r.check(
+        "the vertical row stacks the same pictures, each brought to the widest's width",
+        (|| {
+            let plan = imagejoin::plan(&[left.clone(), right.clone()], imagejoin::Direction::Vertical)?;
+            if plan.size != (400, 967) {
+                return Err(format!(
+                    "the canvas is {}×{}, not the widest 400 by 300 + 500·400/300",
+                    plan.size.0, plan.size.1
+                ));
+            }
+            if plan.pieces[0].to != (400, 300) {
+                return Err(format!(
+                    "the 400×300 picture is drawn {}×{}, not its own 400×300",
+                    plan.pieces[0].to.0, plan.pieces[0].to.1
+                ));
+            }
+            if plan.pieces[1].to != (400, 667) {
+                return Err(format!(
+                    "the 300×500 picture is drawn {}×{}, not 400×667",
+                    plan.pieces[1].to.0, plan.pieces[1].to.1
+                ));
+            }
+            if plan.pieces[0].at != (0, 0) {
+                return Err(format!("the first picture sits at {:?}, not the top", plan.pieces[0].at));
+            }
+            if plan.pieces[1].at != (0, 300) {
+                return Err(format!(
+                    "the second picture sits at {:?}, not 300 px down",
+                    plan.pieces[1].at
+                ));
+            }
+            let want = join_root.join("left-joined-v.png");
+            if plan.out != want {
+                return Err(format!("the stack was to be named {}", plan.out.display()));
+            }
+            let out = imagejoin::join(&[left.clone(), right.clone()], imagejoin::Direction::Vertical)?;
+            if out != want {
+                return Err(format!("the vertical join answered {}", out.display()));
+            }
+            let made = image::open(&want).map_err(|e| format!("the stack does not open: {e}"))?;
+            if (made.width(), made.height()) != (400, 967) {
+                return Err(format!("the stack is {}×{}", made.width(), made.height()));
+            }
+            let px = made.to_rgba8();
+            // Every picture carries the blue 128 of the fixture everywhere (the
+            // red/green gradient moves along each band), so a white pixel in the
+            // band — blue 255 — is a gap that should not be there.
+            let is_picture = |x: u32, y: u32| px.get_pixel(x, y)[2] == 128;
+            for (y, label) in [(0u32, "the top edge"), (299, "the seam"), (966, "the bottom edge")] {
+                if !is_picture(0, y) || !is_picture(399, y) {
+                    return Err(format!("{label} at y = {y} is not picture"));
+                }
+            }
+            Ok(format!(
+                "400×967 stack, both directions kept apart by name, {} bytes",
+                fs::metadata(&want).map(|m| m.len()).unwrap_or(0)
+            ))
+        })(),
+    );
+    r.check(
+        "one picture and a file that is not a picture are both refused, naming why",
+        (|| {
+            let only = imagejoin::plan(&[left.clone()], imagejoin::Direction::Horizontal);
+            match only {
+                Err(e) if e.contains("at least 2") => {}
+                other => {
+                    return Err(format!(
+                        "one picture was not refused: {:?}",
+                        other.err().unwrap_or_default()
+                    ))
+                }
+            }
+            let text = join_root.join("notes.txt");
+            fs::write(&text, b"not a picture").map_err(|e| e.to_string())?;
+            let before = fs::read_dir(&join_root).map_err(|e| e.to_string())?.count();
+            match imagejoin::join(&[left.clone(), text.clone()], imagejoin::Direction::Horizontal) {
+                Err(e) if e.contains("notes.txt") => {}
+                other => {
+                    return Err(format!(
+                        "a text file was not named: {:?}",
+                        other.err().unwrap_or_default()
+                    ))
+                }
+            }
+            let after = fs::read_dir(&join_root).map_err(|e| e.to_string())?.count();
+            if after != before {
+                return Err("the refused join still wrote a file".into());
+            }
+            Ok("Mark at least two pictures to join them. · notes.txt is not a picture".to_string())
+        })(),
+    );
+    // ---- the MP3 row: m4a in, playable mp3 beside it -------------------------
+    r.check(
+        "the MP3 row takes audio files and names its copy after the source",
+        (|| {
+            for ext in ["m4a", "m4b", "aac", "wav", "flac", "ogg", "opus", "wma"] {
+                let p = PathBuf::from(format!("/tmp/song.{ext}"));
+                if !audioconvert::supported(&p) {
+                    return Err(format!(".{ext} was refused"));
+                }
+            }
+            for ext in ["mp3", "mp4", "mkv", "txt", "jpg"] {
+                let p = PathBuf::from(format!("/tmp/song.{ext}"));
+                if audioconvert::supported(&p) {
+                    return Err(format!(".{ext} was taken for an audio file"));
+                }
+            }
+            if audioconvert::supported(Path::new("/tmp/song")) {
+                return Err("an extensionless file was taken for audio".into());
+            }
+            // The name is the source's own stem with .mp3, beside it.
+            let out = audioconvert::output_path(Path::new("/tmp/holiday.m4a"));
+            if out != PathBuf::from("/tmp/holiday.mp3") {
+                return Err(format!("the copy was named {}", out.display()));
+            }
+            // The arguments encode with libmp3lame at the bitrate asked for,
+            // read nothing from the window's input, and drop a video track.
+            let args = audioconvert::convert_args(
+                Path::new("/tmp/holiday.m4a"),
+                Path::new("/tmp/holiday.mp3"),
+                320,
+            );
+            let joined = args.join(" ");
+            for want in ["-nostdin", "libmp3lame", "-b:a 320k", "-vn", "-map_metadata 0"] {
+                if !joined.contains(want) {
+                    return Err(format!("the arguments have no {want}: {joined}"));
+                }
+            }
+            // A rate outside what MP3 can hold is clamped, not passed on.
+            let low = audioconvert::convert_args(
+                Path::new("/a.m4a"),
+                Path::new("/a.mp3"),
+                8,
+            )
+            .join(" ");
+            if !low.contains(&format!("-b:a {}k", audioconvert::MIN_BITRATE)) {
+                return Err(format!("8 kbps was not clamped: {low}"));
+            }
+            Ok(format!(
+                "8 inputs taken, mp3/mp4 refused, holiday.m4a → holiday.mp3 at 320 kbps"
+            ))
+        })(),
+    );
+
+    // A real m4a, made here with ffmpeg, so the check needs nothing from the
+    // person. Without ffmpeg there is nothing to convert with and the row says
+    // so, which is the honest result rather than a failure.
+    let audio_root = base.join("mp3");
+    let _ = fs::create_dir_all(&audio_root);
+    let song = audio_root.join("tone.m4a");
+    let made_song = audioconvert::ffmpeg()
+        .map(|exe| {
+            std::process::Command::new(exe)
+                .args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=1",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-y",
+                ])
+                .arg(&song)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+
+    fn wait_convert(d: &mut audioconvert::Convert) -> Result<audioconvert::Outcome, String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Some(out) = d.poll() {
+                return Ok(out);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err("the conversion did not finish in 30 seconds".into())
+    }
+
+    r.check(
+        "a real m4a is converted to a playable MP3 beside it",
+        (|| {
+            if audioconvert::ffmpeg().is_none() {
+                return Ok("no ffmpeg on this machine — the row says so instead".to_string());
+            }
+            if !made_song {
+                return Err("ffmpeg could not make the test m4a".into());
+            }
+            let before = fs::metadata(&song).map_err(|e| e.to_string())?.len();
+            let mut d = audioconvert::Convert::new(vec![song.clone()]);
+            let plan = d.plan()?;
+            let want = audio_root.join("tone.mp3");
+            if plan.len() != 1 || plan[0].out != want {
+                return Err(format!(
+                    "the copy was to be {:?}",
+                    plan.iter().map(|p| p.out.display().to_string()).collect::<Vec<_>>()
+                ));
+            }
+            d.bitrate = 320;
+            if !d.begin() {
+                return Err("the conversion did not start".into());
+            }
+            let out = wait_convert(&mut d)?;
+            if out.written.len() != 1 || !out.failures.is_empty() {
+                return Err(format!(
+                    "{} written, {} failed: {:?}",
+                    out.written.len(),
+                    out.failures.len(),
+                    out.failures
+                ));
+            }
+            // Read the file the plan named, never a re-derived name.
+            let bytes = fs::read(&want).map_err(|e| format!("the copy cannot be read: {e}"))?;
+            if bytes.is_empty() {
+                return Err("the copy is empty".into());
+            }
+            let tagged = bytes.starts_with(b"ID3");
+            let framed = bytes.len() > 1 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0;
+            if !tagged && !framed {
+                return Err("the copy carries neither an ID3 tag nor an MP3 frame".into());
+            }
+            // The machine's own reader agrees it is MPEG audio layer 3, when
+            // ffprobe is there to ask.
+            if let Some(probe) = std::env::var_os("PATH").and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|d| d.join("ffprobe"))
+                    .find(|c| c.is_file())
+            }) {
+                let said = std::process::Command::new(probe)
+                    .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1"])
+                    .arg(&want)
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+                if said != "mp3" {
+                    return Err(format!("ffprobe read the copy as {said:?}"));
+                }
+            }
+            let after = fs::metadata(&song).map_err(|e| e.to_string())?.len();
+            if after != before {
+                return Err("the source changed when it should not have".into());
+            }
+            let stray = fs::read_dir(&audio_root)
+                .map_err(|e| e.to_string())?
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().contains(".part"));
+            if stray {
+                return Err("a part file was left behind".into());
+            }
+            Ok(format!("tone.m4a ({before} bytes) → tone.mp3 ({} bytes)", bytes.len()))
+        })(),
+    );
+    r.check(
+        "a second conversion steps aside instead of overwriting the first",
+        (|| {
+            if audioconvert::ffmpeg().is_none() || !made_song {
+                return Ok("no ffmpeg on this machine — nothing to step aside".to_string());
+            }
+            let mut d = audioconvert::Convert::new(vec![song.clone()]);
+            let plan = d.plan()?;
+            let want = audio_root.join("tone (1).mp3");
+            if plan[0].out != want {
+                return Err(format!("the second copy was to be {}", plan[0].out.display()));
+            }
+            d.begin();
+            let out = wait_convert(&mut d)?;
+            if out.written.len() != 1 {
+                return Err(format!("{} written: {:?}", out.written.len(), out.failures));
+            }
+            let first = fs::metadata(audio_root.join("tone.mp3")).map_err(|e| e.to_string())?.len();
+            let second = fs::metadata(&want).map_err(|e| e.to_string())?.len();
+            if first == 0 || second == 0 {
+                return Err("one of the two copies is empty".into());
+            }
+            Ok(format!("tone (1).mp3, both copies kept ({first} / {second} bytes)"))
+        })(),
+    );
+
     r.check(
         "a JPEG copy is written as a JPEG at the size asked for",
         (|| {
@@ -7210,9 +7932,16 @@ me@host:/data /home/me/data fuse.sshfs rw 0 0
             if joined != dialog.join("new picture.png") {
                 return Err(format!("{joined:?}"));
             }
-            let typed = crate::pick::save_target(&dialog, "/tmp/elsewhere.png")
+            // A typed absolute path is answered as typed; the root it starts
+            // from is the platform's own (`/` or `C:\`).
+            let elsewhere = if cfg!(windows) {
+                std::path::PathBuf::from("C:\\elsewhere.png")
+            } else {
+                std::path::PathBuf::from("/tmp/elsewhere.png")
+            };
+            let typed = crate::pick::save_target(&dialog, &elsewhere.display().to_string())
                 .ok_or("a typed path was answered empty")?;
-            if typed != std::path::PathBuf::from("/tmp/elsewhere.png") {
+            if typed != elsewhere {
                 return Err(format!("{typed:?}"));
             }
             if crate::pick::save_target(&dialog, "   ").is_some() {
@@ -7221,6 +7950,252 @@ me@host:/data /home/me/data fuse.sshfs rw 0 0
             Ok(joined.display().to_string())
         })(),
     );
+
+    // ---- the icon view's folder captions ---------------------------------
+    r.check(
+        "a folder's caption counts everything below it, with honest singulars",
+        (|| -> Result<String, String> {
+            let tree = base.join("foldersize");
+            write(&tree.join("top.txt"), b"0123456789")?; // 10 bytes
+            write(&tree.join("sub/inner.txt"), b"01234")?; // 5
+            write(&tree.join("sub/deep/leaf.txt"), b"0")?; // 1
+            let want = crate::folderstat::FolderSize {
+                bytes: 16,
+                files: 3,
+                dirs: 2,
+            };
+            let got = crate::folderstat::scan(&tree);
+            if got != want {
+                return Err(format!("the walk says {got:?}, the tree holds {want:?}"));
+            }
+            if crate::folderstat::size_line(want) != crate::fsutil::format_size(16) {
+                return Err(format!(
+                    "the size line is {:?}",
+                    crate::folderstat::size_line(want)
+                ));
+            }
+            if crate::folderstat::count_line(want) != "3 files · 2 folders" {
+                return Err(format!(
+                    "the count line is {:?}",
+                    crate::folderstat::count_line(want)
+                ));
+            }
+            let one = crate::folderstat::FolderSize {
+                bytes: 5,
+                files: 1,
+                dirs: 1,
+            };
+            if crate::folderstat::count_line(one) != "1 file · 1 folder" {
+                return Err(format!(
+                    "the singulars read {:?}",
+                    crate::folderstat::count_line(one)
+                ));
+            }
+            let none = crate::folderstat::FolderSize::default();
+            if crate::folderstat::size_line(none) != "Empty"
+                || !crate::folderstat::count_line(none).is_empty()
+            {
+                return Err("a folder with nothing in it is not called Empty".into());
+            }
+            Ok(crate::folderstat::summary(want))
+        })(),
+    );
+    r.check(
+        "the caption is measured off the drawing thread and rescanned when the folder changes",
+        (|| -> Result<String, String> {
+            let tree = base.join("foldersize");
+            let ctx = egui::Context::default();
+            let mut info = crate::folderstat::FolderInfo::new();
+            // The first ask must not block: it queues the walk and answers None,
+            // which is what the view draws an ellipsis for.
+            if info.get(&tree).is_some() {
+                return Err("the first ask answered without walking".into());
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let first = loop {
+                info.poll(&ctx);
+                if let Some(v) = info.get(&tree) {
+                    break Some(v);
+                }
+                if Instant::now() > deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let first = first.ok_or("the walk never answered")?;
+            if first.bytes != 16 || first.files != 3 || first.dirs != 2 {
+                return Err(format!("the walk answered {first:?}"));
+            }
+            // A new file in the folder moves its mtime, so the answer kept for it
+            // is handed back once and then replaced — never kept for ever.
+            write(&tree.join("later.txt"), b"01")?;
+            let stale = info.get(&tree).ok_or("the old answer was dropped")?;
+            if stale.bytes != 16 {
+                return Err(format!("the answer was not the old one but {stale:?}"));
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let fresh = loop {
+                info.poll(&ctx);
+                if let Some(v) = info.get(&tree) {
+                    if v.bytes == 18 {
+                        break Some(v);
+                    }
+                }
+                if Instant::now() > deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let fresh = fresh.ok_or("the rescan never answered")?;
+            if fresh.files != 4 {
+                return Err(format!("the rescan answered {fresh:?}"));
+            }
+            Ok(format!("16 B then 18 B · 4 files"))
+        })(),
+    );
+    r.check(
+        "the icon view asks for a folder's caption while it draws the tile",
+        (|| -> Result<String, String> {
+            use crate::search::ThumbCache;
+            use crate::state::{Clipboard, Pane, Request, ViewMode};
+            let root = base.join("foldercaption");
+            write(&root.join("inside.txt"), b"abc")?;
+            write(&root.join("child/leaf.txt"), b"45678")?;
+            write(&root.join("plain.txt"), b"x")?;
+            let mut pane = Pane::new(44, root.clone());
+            pane.view = ViewMode::Icons;
+            pane.load(root.clone());
+            let ctx = egui::Context::default();
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(900.0, 500.0),
+            ));
+            let mut info = crate::folderstat::FolderInfo::new();
+            for _ in 0..2 {
+                let _ = ctx.run(raw.clone(), |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let mut thumbs = ThumbCache::new();
+                            let clip = Clipboard::new();
+                            let mut reqs: Vec<Request> = Vec::new();
+                            let mut vctx = crate::views::ViewCtx {
+                                thumbs: &mut thumbs,
+                                folderinfo: &mut info,
+                                folder_info: true,
+                                clipboard: &clip,
+                                reqs: &mut reqs,
+                                split: false,
+                                active: true,
+                                show_location_bar: false,
+                                other_dir: None,
+                                new_docs: Vec::new(),
+                                pick: false,
+                            };
+                            pane.ui(ui, &mut vctx);
+                        });
+                });
+            }
+            let child = root.join("child");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let answer = loop {
+                info.poll(&ctx);
+                if let Some(v) = info.get(&child) {
+                    break Some(v);
+                }
+                if Instant::now() > deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let answer = answer.ok_or("the icon view never asked what is inside the sub-folder")?;
+            let want = crate::folderstat::FolderSize {
+                bytes: 5,
+                files: 1,
+                dirs: 0,
+            };
+            if answer != want {
+                return Err(format!("the sub-folder came out {answer:?}"));
+            }
+            // The numbers are written on the folder's face and **scale with the
+            // tile**: a folder zoomed up carries bigger words, and every tile at
+            // one zoom carries the same size. A tile too small to read keeps its
+            // plain icon.
+            let mut said = String::new();
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let painter = ui.painter();
+                        let face_of = |h: f32| {
+                            crate::theme::folder_face_block(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::Vec2::splat(h),
+                            ))
+                        };
+                        let (big, big_px, big_pitch) = face_of(64.0);
+                        let (_, huge_px, _) = face_of(256.0);
+                        let (_, tiny_px, _) = face_of(16.0);
+                        let (Some(big_px), Some(huge_px)) = (big_px, huge_px) else {
+                            said = "a 64 px folder was given no label".into();
+                            return;
+                        };
+                        if tiny_px.is_some() {
+                            said = "a 16 px folder claims to fit a readable label".into();
+                            return;
+                        }
+                        // Four times the tile, four times the words: the label is
+                        // proportional, not a constant.
+                        if (huge_px / big_px - 4.0).abs() > 0.05 {
+                            said = format!("the size is not proportional: {big_px} then {huge_px}");
+                            return;
+                        }
+                        if big_pitch * 3.0 > big.height() + 0.5 {
+                            said = format!("the block does not fit a 64 px face: {big_pitch} × 3");
+                            return;
+                        }
+                        if big_px < 8.0 {
+                            said = format!("the default tile writes at {big_px} px");
+                            return;
+                        }
+                        // The longest line has to fit the face at the default zoom,
+                        // or every tile would carry an ellipsis there.
+                        let widest = crate::folderstat::face_lines(want)
+                            .iter()
+                            .map(|l| {
+                                painter
+                                    .layout_no_wrap(
+                                        l.clone(),
+                                        egui::FontId::monospace(big_px),
+                                        crate::theme::text(),
+                                    )
+                                    .size()
+                                    .x
+                            })
+                            .fold(0.0f32, f32::max);
+                        if widest > big.width() {
+                            said = format!(
+                                "the longest line is {widest:.1} px on a {:.1} px face",
+                                big.width()
+                            );
+                            return;
+                        }
+                        let _ = (big_pitch, huge_px);
+                        said = format!(
+                            "asked and answered; {big_px:.1} px at 64, {huge_px:.1} px at 256; block {:.1} px in a {:.1} px face; {widest:.1} px line",
+                            big_pitch * 3.0,
+                            big.height()
+                        );
+                    });
+            });
+            if said.starts_with("asked and answered") {
+                return Ok(said.trim_start_matches("asked and answered; ").to_owned());
+            }
+            Err(said)
+        })(),
+    );
+
 
     let _ = fs::remove_dir_all(&base);
     if r.failures == 0 {

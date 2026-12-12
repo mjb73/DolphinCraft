@@ -7,8 +7,27 @@ drag and drop, the information panel — and adds a few tools of its own.
 
 ## Download
 
-Prebuilt Linux binaries are on the [releases page](https://github.com/mjb73/DolphinCraft/releases):
-a tarball and an identical `.zip` per architecture (x86_64, aarch64), each with a `.sha256`.
+Prebuilt binaries are on the [releases page](https://github.com/mjb73/DolphinCraft/releases),
+each with a `.sha256`:
+
+| platform | download | how |
+| --- | --- | --- |
+| Linux x86_64 / aarch64 | `dolphincraft-<version>-<arch>-linux.tar.gz` (and an identical `.zip`) | `install.sh` below, or unpack and run |
+| Windows x86_64 | `dolphincraft-<version>-x86_64-windows.zip` | unzip anywhere, run `dolphincraft.exe` |
+
+The Windows exe is self-contained (a static C runtime, so no Visual C++
+redistributable) and needs no installer. It is not code-signed, so SmartScreen may
+ask *More info* → *Run anyway* the first time. Settings live in
+`%APPDATA%\dolphin-remake\config.json` and previews in
+`%LOCALAPPDATA%\file-craft\thumbs`.
+
+Everything the platform has a real answer for is the platform's own on Windows:
+Delete uses the **Recycle Bin**, *Open* starts the registered program, *Open
+Terminal* opens `cmd` in the folder, and the Places panel lists the drive letters
+that exist. The parts Windows has no equivalent for say so rather than pretending:
+no owner row in Properties (no uid), no executable bit, an empty Trash view (the
+Recycle Bin is not a folder), and *Check for Updates…* offers the release page
+instead of replacing a running exe.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mjb73/DolphinCraft/main/install.sh | sh
@@ -16,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/mjb73/DolphinCraft/main/install.sh 
 
 `install.sh` needs no root: it unpacks the release into `~/.local/bin/dolphincraft`, writes
 `~/.local/share/applications/dolphincraft.desktop` with an absolute path, and refreshes the
-release. Set `PREFIX` to install elsewhere, or `DOLPHINCRAFT_VERSION=v0.1.8` to pin a
+release. Set `PREFIX` to install elsewhere, or `DOLPHINCRAFT_VERSION=v0.1.9` to pin a
 release.
 
 The tarballs are built on Debian 12 on purpose, so the binary asks for glibc 2.35 — Debian 12,
@@ -26,7 +45,10 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
 ## What it does
 
 - **Places sidebar**: Home, Desktop, Documents, Downloads, Music, Pictures,
-  Videos, Trash, plus removable drives and your own shortcuts.
+  Videos, Trash, plus removable drives and your own shortcuts. The list is split
+  into **Standard** (the folders the original fixes) and **Custom** (everything
+  you pinned, groups included), and each half folds with a click on its heading;
+  **Devices** folds the same way.
   Shortcuts can be given a colour, renamed, reordered by dragging, and removed.
   **Shortcut groups** hold them: right-click the Shortcuts heading for *New
   Group…*, then drag shortcuts onto the group or use *Move to Group*. A group
@@ -34,7 +56,7 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
   it keeps them.
 - **Tabs**, one per browsing session, in the window's own title row across the very
   top — the tab strip *is* the title bar, so there is one line where there used to be
-  two: the window's name and its release (`DolphinCraft 0.1.8`) sit at its left end,
+  two: the window's name and its release (`DolphinCraft 0.1.9`) sit at its left end,
   before the first tab; drag the bar to move the window, double-click its empty
   space to maximize, and the
   minimize/maximize/close buttons sit at its right end (the toolbar below it belongs
@@ -79,6 +101,20 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
   a page of the picture wall is the pictures in the window and a page of details
   rows is the rows in it. The window moves with the cursor every time: by exactly
   its own height for a page, and to its top or its bottom for Home and End.
+- **Folders say what is inside them**: in the icon view every folder carries its
+  contents **on the folder itself** — the total size of everything below it, its
+  file count and its sub-folder count (`3.3 MiB` / `3 files` / `2 folders`), or
+  just **Empty** for a folder with nothing in it. The numbers are counted on
+  background threads, so a folder holding a build tree or a photo library never
+  holds the window; an answer is reused for the session and counted again when
+  the folder changes. The three lines are left justified on the folder's own
+  margin, set in the window's monospace font, and **sized in proportion to the
+  folder** — 8 px on the default 64 px tile, and bigger as you zoom in, so every
+  tile at one zoom carries the same size and a folder zoomed up carries words to
+  match. A line too wide for the face elides rather than shrinking the type, a
+  folder too small to read keeps its plain icon, and the whole sentence is
+  repeated on hover. *Settings → Previews and sizes → Size and
+  contents under folders* switches it off.
 - **Video previews**: a video shows its **first frame** wherever a picture shows
   itself — the icon grid, the compact and details rows, and the picture wall —
   instead of a generic film icon. The frame is taken by `ffmpeg` (the one your
@@ -86,6 +122,15 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
   so a 4K film costs about as much as a photo. Without `ffmpeg` installed the
   item simply keeps its kind icon; thumbnails are cached the same way a
   picture's are, so a folder of films fills once and stays filled.
+- **SVG previews**: an `.svg` or `.svgz` file draws **itself** — the vector is
+  rasterised in-process by [resvg](https://github.com/linebender/resvg) (pure
+  Rust, so no `librsvg` to install) at the size the tile is drawn at, which is
+  what keeps a 24 px icon crisp when you zoom the view. That covers the icon
+  grid, the compact and details rows, the picture wall and the picture viewer.
+  The tile keeps the file's own shape — the size its root tag declares, or its
+  `viewBox` — rather than the square a video gets. Nothing else changes: an SVG
+  still opens in the picture viewer like any other picture, and a file over
+  8 MiB is left as its kind icon rather than rasterised.
 - **Picture controls in the file view**: above the icon grid of any folder that
   holds pictures, a one-row strip carries the thumbnail size slider (50–400 px
   in the picture wall, the same 16–400 px ladder here), plus switches for
@@ -179,17 +224,54 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
     WebP, BMP and TIFF are written; JPEG gets a quality slider. It works from the
     right-click menu, from *Tools → Resize Image…*, and from the side panel's
     *Added tools* group.
+  - **Convert to MP3…** — right-click a set of **m4a** files (m4b, aac, wav,
+    FLAC, Ogg, Opus and WMA too) and each one is written out as an MP3 beside
+    itself, at 128, 192, 256 or 320 kbps. The tags are copied over, a cover
+    picture or video track is dropped, and the original file is left exactly
+    where it is: a name already taken steps aside to `song (1).mp3` rather than
+    overwriting anything. The encoding is done by `ffmpeg`, which your computer
+    already has for video previews; without it the window says so instead of
+    failing quietly. It works from *Tools → Convert to MP3…* and from the side
+    panel's *Added tools* group.
+  - **Join Images (H)** and **Join Images (V)** — mark two or more pictures and
+    pick either row (right click, *Tools →*, or the side panel's *Added tools*
+    group) and they are written as one new file beside the first one, in the
+    order the rows are shown: **(H)** lays them side by side, left to right,
+    **(V)** stacks them one above the other. `a.png` + `b.png` →
+    `a-joined.png` (H) or `a-joined-v.png` (V), stepping aside to `a-joined (1).png`
+    rather than overwriting anything, so a row of pictures and a stack of the
+    same ones can sit in one folder. **Every picture is brought to the join
+    before it goes in**: for (H) each one is scaled so its height is the tallest
+    picture's height, for (V) so its width is the widest picture's width, always
+    keeping its own shape — a small photograph beside a large one is fitted to
+    it rather than left in a white trough, and the band comes out edge to edge.
+    The copy takes the first picture's format (PNG, JPEG, WebP, BMP or TIFF).
+    There is no window
+    to fill in: the row does the work and the new file appears selected in the
+    folder.
+  - **Copy, cut and paste work outside the window** — a copy marks the files on
+    the system clipboard as well as in here, in the forms a desktop program reads
+    (`text/uri-list`, `text/plain`, and `x-special/gnome-copied-files`, which
+    carries the cut), so what you copy here pastes into another program and what
+    you copy there pastes here. This is the route into a **Wayland-native** window
+    such as a browser: an X11 drag (below) reaches other X11 windows only, because
+    the compositor bridges a drag in one direction and a clipboard in both.
   - **Drag and drop, both ways** — a file or a picture dragged out of the window
-    is handed to whatever program takes it (a chat window, a browser, an image
+    is handed to whatever X11 program takes it (a chat window, a browser, an image
     editor, another file manager): the drop carries the usual `text/uri-list`,
     so the other program gets the file itself, not a copy of its contents. A
     selection goes in one drag, and a long list — hundreds of pictures — is
     transferred in chunks rather than cut short. Dragging *into* the window
     copies the files into the folder on screen: a wash names that folder while
     the drag is held over it, a name already taken steps aside, and nothing is
-    ever overwritten. On a Wayland session the window opens as an X11 one so both
-    drags can reach the desktop (`DOLPHINCRAFT_BACKEND=wayland` keeps the
-    compositor's own path at the cost of them).
+    ever overwritten. An item can also be dragged **onto a folder in the same
+    view**: a small tile of the item follows the pointer so the carry is always
+    visible, the folder is ringed while the drag is held over it, letting go
+    moves the items into it (hold **Ctrl** to copy), and letting go anywhere
+    else — or pressing Escape — leaves them where they are. On a Wayland session
+    the window opens as an X11 one so the drags can reach the desktop
+    (`DOLPHINCRAFT_BACKEND=wayland` keeps the compositor's own path at the cost
+    of them).
 - **Copy to Other View / Move to Other View** (**Shift+F5** / **Shift+F6**), and
     **Copy To… / Move To…** from the right-click menu: the marked items go into the
     view beside this one, or into a folder picked in a small window with a field to
@@ -319,6 +401,11 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
   **Ctrl+Z** or the app menu's *Undo Move to Trash* still brings the items back
   afterwards. If you ever want the question back, all three of Dolphin's
   confirmation switches live in the app menu under *Deleting*.
+- **Emptying the Trash** is one right-click away from anywhere: the Places
+  panel's **Trash** row carries *Empty Trash*, the Trash view's own background
+  carries it as its single row, and a right-click on an item in the Trash offers
+  it beside *Restore* and *Delete Permanently*. It is greyed out while the Trash
+  is empty, and the question it asks counts what is actually on the disk.
 
 ## Running it
 
@@ -370,6 +457,8 @@ Options:
 --extract <archive>       open the unpack window on that archive at once
 --resize <picture>        open the Resize Image window on that picture at once
                           (used to photograph it)
+--convert-mp3 <file>      open the Convert to MP3 window on that audio file at
+                          once (used to photograph it)
 --drag-out <file>...       hand those files to another program as a drag, for
                           checking the hand-over without a mouse
 --pick open|save          be a file dialog: choose a file (or save one), print the
@@ -431,6 +520,7 @@ marked as estimated, and the reason is written next to it.
 | `src/theme.rs` | colours, icons drawn in code, fonts |
 | `src/panels.rs` | sidebar, information panel, menus, Quick Look, Bulk Rename, duplicates |
 | `src/imageresize.rs` | the Resize Image window's engine: megapixels in, same shape out |
+| `src/imagejoin.rs` | the Join Images engine: marked pictures side by side or stacked, one new file |
 | `src/dragout.rs` | the drag out of the window: XDND spoken to the X server directly |
 | `src/search.rs` | searching a folder and filtering the results |
 | `src/fsutil.rs` | file operations, sizes, dates, thumbnails, trash |

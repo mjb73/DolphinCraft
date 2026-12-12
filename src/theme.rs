@@ -860,6 +860,133 @@ fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
 }
 
+/// The front face of the folder icon: the plate `draw_folder` fills, and the
+/// plate the size and the counts are written on. Shared so the two cannot drift
+/// apart — writing the label on a rect of its own put the numbers over the tab
+/// and off the body the first time.
+pub fn folder_face(rect: Rect) -> Rect {
+    let (w, h) = (rect.width(), rect.height());
+    Rect::from_min_max(
+        Pos2::new(rect.left() + w * FOLDER_FACE_X, rect.top() + h * FOLDER_FACE_TOP),
+        Pos2::new(
+            rect.right() - w * FOLDER_FACE_X,
+            rect.bottom() - h * FOLDER_FACE_BOTTOM,
+        ),
+    )
+}
+
+/// The folder body's insets inside the icon box, as shares of its width and
+/// height. Added for the label on the folder's face, and read by `draw_folder`
+/// so the plate and the writing are the same rectangle.
+pub(crate) const FOLDER_FACE_X: f32 = 0.05;
+pub(crate) const FOLDER_FACE_TOP: f32 = 0.22;
+pub(crate) const FOLDER_FACE_BOTTOM: f32 = 0.08;
+
+/// How large the folder's face is written, as a share of the tile's own height.
+///
+/// The writing is **proportional to the folder**: 12.5 % of the icon box, which
+/// is 8 px on the default 64 px tile and 25 px on a 200 px one. The person's two
+/// corrections are both held here — the words must not be a constant size, so
+/// that zooming a folder in does not leave the numbers behind (*"when the folders
+/// are bigger, the text size is not updated"*), and every tile at a given zoom
+/// gets the same size, so a row of folders reads as one block.
+///
+/// The ratio was 14 % until the person asked for the words a little smaller
+/// (*"slightly smaller to give a bit more buffer space to the edge of the
+/// folder"*): at 14 % the block's last line sat on the plate's own margin, and
+/// the count line ran to the edge on a full folder. The smaller size buys that
+/// margin back on every tile, and the extra width lets more of a long count line
+/// stand before it elides.
+pub(crate) const FOLDER_FACE_RATIO: f32 = 0.125;
+/// Under this the letters are a smudge, so a very small folder carries no label
+/// and the details view's *Size* column carries the numbers instead.
+pub(crate) const FOLDER_FACE_MIN_PX: f32 = 6.0;
+/// Line pitch as a multiple of the size: a little more than the font's own
+/// height, so the three lines read as one block and never touch.
+pub(crate) const FOLDER_FACE_PITCH: f32 = 1.34;
+
+/// The size the face is written at for a tile `h` px tall, or `None` when that is
+/// too small to read. The block is sized against the same ratio at every zoom, so
+/// the three lines fill the face the same way at 64 px as at 400 px.
+pub(crate) fn folder_face_px(h: f32) -> Option<f32> {
+    let px = h * FOLDER_FACE_RATIO;
+    (px >= FOLDER_FACE_MIN_PX).then_some(px)
+}
+
+/// The face's writing rect, the size to write at and the line pitch — public so a
+/// check can prove the writing scales with the tile and still fits it.
+pub(crate) fn folder_face_block(rect: Rect) -> (Rect, Option<f32>, f32) {
+    let face = folder_face(rect);
+    let inner = face.shrink2(egui::vec2(face.width() * 0.08, face.height() * 0.08));
+    let px = folder_face_px(rect.height());
+    let pitch = px.map(|p| p * FOLDER_FACE_PITCH).unwrap_or(0.0);
+    (inner, px, pitch)
+}
+
+/// What is inside the folder, written on its front face — the size of everything
+/// below it, the file count and the sub-folder count, one to a line, all **left
+/// justified** on the same margin.
+///
+/// The font is the window's monospace family (JetBrains Mono first in the stack),
+/// because the three lines are a column of figures and a column reads as one when
+/// the digits line up. The size follows the tile (`folder_face_px`), so a folder
+/// zoomed up carries bigger words rather than the same small ones. Nothing is
+/// forced to fit: a line wider than the writing rect goes through `fit_left` and
+/// ends in an ellipsis, and the tooltip carries the whole sentence. The ink is a
+/// literal near-black: the plate is blue in both palettes, and `c(..)` would flip
+/// the words to near-white on light mode.
+pub fn draw_folder_face(painter: &egui::Painter, rect: Rect, lines: &[String]) {
+    let lines: Vec<&String> = lines.iter().filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return;
+    }
+    let (inner, px, pitch) = folder_face_block(rect);
+    // `None` is the small-tile refusal, and the guard is the block against the
+    // face's own height in case the ratios are ever edited apart.
+    let Some(px) = px else {
+        return;
+    };
+    let rows = lines.len() as f32;
+    if pitch * rows > inner.height() + 0.5 {
+        return;
+    }
+    let font = FontId::monospace(px);
+    let ink = Color32::from_rgb(26, 32, 38);
+    let mut y = inner.center().y - pitch * rows * 0.5 + pitch * 0.5;
+    for line in lines {
+        let text = fit_left(painter, line, font.clone(), inner.width(), ink);
+        let galley = painter.layout_no_wrap(text, font.clone(), ink);
+        painter.galley(Pos2::new(inner.left(), y - galley.size().y * 0.5), galley, ink);
+        y += pitch;
+    }
+}
+
+/// `text` shortened with an ellipsis until it fits `max_w` at the given font —
+/// the label's own rule, since the words are a fixed size and the tile is not.
+fn fit_left(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    max_w: f32,
+    ink: Color32,
+) -> String {
+    let width = |s: String| painter.layout_no_wrap(s, font.clone(), ink).size().x;
+    if width(text.to_owned()) <= max_w {
+        return text.to_owned();
+    }
+    let (mut lo, mut hi) = (0usize, text.chars().count());
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let candidate = text.chars().take(mid).collect::<String>() + "…";
+        if width(candidate) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    text.chars().take(lo).collect::<String>() + "…"
+}
+
 fn draw_folder(painter: &egui::Painter, rect: Rect, alpha: u8, tint: Option<Color32>) {
     let (body, top, shade) = match tint {
         Some(base) => (
@@ -874,10 +1001,10 @@ fn draw_folder(painter: &egui::Painter, rect: Rect, alpha: u8, tint: Option<Colo
         ),
     };
     let (w, h) = (rect.width(), rect.height());
-    let x0 = rect.left() + w * 0.05;
-    let x1 = rect.right() - w * 0.05;
-    let y0 = rect.top() + h * 0.22;
-    let y1 = rect.bottom() - h * 0.08;
+    let x0 = rect.left() + w * FOLDER_FACE_X;
+    let x1 = rect.right() - w * FOLDER_FACE_X;
+    let y0 = rect.top() + h * FOLDER_FACE_TOP;
+    let y1 = rect.bottom() - h * FOLDER_FACE_BOTTOM;
     let r = CornerRadius::same((h * 0.07).clamp(1.0, 4.0) as u8);
     // Tab behind the body.
     let tab = Rect::from_min_max(

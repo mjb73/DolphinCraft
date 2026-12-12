@@ -120,6 +120,22 @@ Double-click behaviour is configurable in the original (`Double-click triggers`,
   per item holding `[Trash Info] Path=` and `DeletionDate=` — the freedesktop
   convention Dolphin uses (strings `Restore to Former Location`, `Empty Trash`,
   `Configure Trash`). The rebuild writes the same format.
+* **Empty Trash is offered wherever the original offers it, and the item count
+  in the question is read off the disk.** The original adds the row to the Trash
+  view — a row's context menu, and the view's own empty space (`FUN_0018db20`
+  adds `"@action:inmenu" "Empty Trash"` at 0x8e6cf, then `setEnabled` with the
+  negation of the emptiness test at `FUN_001a3750`) — and greys it out while the
+  Trash is empty. The rebuild used to leave the Trash's background with no menu
+  at all (the *Create New* menu is gated off there), so the only ways out were a
+  right-click on one of the items or three levels into the app menu
+  (*Settings ▸ Deleting*), which reads as "there is no way to empty the Trash".
+  It now carries the same single-row menu on the background — *Empty Trash*,
+  disabled while empty — and the same row on the Places panel's own **Trash**
+  shortcut, so a full Trash can be emptied from any folder. The count in
+  "delete its N item(s)" and the already-empty answer are taken from
+  `~/.local/share/Trash` rather than the open view's list, because the row is
+  now reachable while the Trash is not the folder on screen and the view's
+  list goes stale when another program trashes something.
 * Size text is IEC with one decimal (`1718.4 KiB`), as in the capture.
 * The file list writes absolute short dates, `dd/MM/yyyy HH:mm`
   (`06/11/2026 18:43`), even for files changed minutes earlier — the capture
@@ -225,10 +241,23 @@ What the rebuild does (`app/src/search.rs`, `app/src/views.rs`):
 * `--zoom <0..16>` and `--view icons|compact|details` were added so a picture can
   be taken at a chosen zoom level; `--screenshot` still uses factory settings.
 * finished previews are kept on disk in `~/.cache/file-craft/thumbs`, named after
-  the file, its modification time and the pixel size — the same role as the
-  original's `~/.cache/thumbnails` (KIO `ThumbCreator` cache, kept per size, which
-  is why a bigger zoom step re-renders instead of stretching the old picture).
-  Entries nobody has opened for two months are pruned on start.
+  the file, its **identity** and the pixel size — the same role as the original's
+  `~/.cache/thumbnails` (KIO `ThumbCreator` cache, kept per size, which is why a
+  bigger zoom step re-renders instead of stretching the old picture). The identity
+  is the modification time in **nanoseconds** plus the byte length, not the whole
+  second the name used at first: delete `a.png`, rename `b.png` to `a.png` and both
+  writes can land inside one second, and a second-resolution key handed the new
+  name the deleted picture's cached PNG. Entries nobody has opened for two months
+  are pruned on start (the key change orphans the previews written before it, so
+  the first visit to a folder decodes again).
+* the in-memory `ThumbCache` entry is stamped with the same identity and checks it
+  on every request, so a path that comes to hold different bytes (a rename over a
+  deleted file's name, a copy over the top) drops its texture, its shape, its
+  cached byte length and its "failed" flag, and asks for a new render. A render
+  that was already running for the old bytes comes back with the old stamp and is
+  dropped instead of being installed over the new request. Before this the cache
+  answered by path alone, so the renamed file drew the deleted file's picture —
+  reported as "the new file disappears and the old one reappears".
 * decoding runs on one worker per core (at most eight). A folder with 76
   pictures fills every visible tile while the window is still opening, instead
   of the first dozen only.
@@ -345,6 +374,8 @@ section around it, with the jump keys the person asked to see:
 | what | value | where |
 | --- | --- | --- |
 | section | `Shortcuts`, foldable, `+` button | `shortcuts_header` in `app/src/main.rs` |
+| halves | inside `Shortcuts`, two groups that fold on their own: `Standard` (`config.standard_expanded`, count = the fixed rows) and `Custom` (`config.custom_expanded`, count = `App::pinned_count`); both headings are `group_header_at(.., 10.0)`, indented so they read as children of `Shortcuts` | `App::places_panel` |
+| foldable groups | `Network`, `Recent Files`, `Recent Locations`, `Devices` and `Added tools` are the same heading; `Devices` used to be a bare label (`section_header`, since deleted) and now carries `config.devices_expanded` | `recent_group_header` |
 | rows | Home, Desktop, Documents, Downloads, Music, Pictures, Videos, Trash, then pinned folders in the order they were added | `App::shortcut_entries` |
 | key badges | `Alt+1` … `Alt+9`, first nine rows, dim mono badge at the right edge | `row_impl` key argument |
 | jump keys | `Alt+1` … `Alt+9` → `apply_tag("__sc_N__")` | `handle_shortcuts` |
@@ -3355,6 +3386,184 @@ silently.
 `mechanics.json` gains nine values for the same table, each with its source or
 marked *added*.
 
+## This pass: Convert to MP3 (asked for by the person)
+
+The person's words: *"for dolphincraft in the tool section, I'd like to add a
+tool for conversion from m4a to mp3"*.
+
+The original has no audio conversion action at all, so every string, the
+bitrates and the file naming here are this build's own. What is not this build's
+is the encoder: an m4a is AAC inside an MP4 container, and decoding it here
+would mean a Rust decoder per input format, so the work goes to **ffmpeg**, the
+same program the video previews already use (`video.rs`), encoding with
+`libmp3lame` — verified present on this machine
+(`ffmpeg -encoders | grep libmp3lame` → `A....D libmp3lame`). Without ffmpeg the
+window says so in its own sentence instead of failing silently, the way the
+archive tools say when `zip` is missing.
+
+| what | value | source |
+| --- | --- | --- |
+| program | **ffmpeg** from `PATH`, `libmp3lame` | `audioconvert::ffmpeg` (reuses `video::ffmpeg`) |
+| inputs | **m4a, m4b, aac, wav, flac, ogg, opus, wma** | `audioconvert::INPUTS` |
+| refused inputs | `mp3` (already converted), `mp4`/`mkv`/`mov`/`webm`/`avi` (a video container — the sound is not extracted), anything else | `Item::read`'s own sentence per file |
+| bitrates | **128, 192, 256, 320 kbps**, one click each and the one in force drawn as the choice (`selectable_label`, so a press is visibly a press); 192 on a fresh window | `BITRATES` / `DEFAULT_BITRATE` |
+| clamped range | **32–320 kbps** | `MIN_BITRATE` / `MAX_BITRATE`, MPEG-1 layer 3's own range |
+| output name | `<stem>.mp3` beside the source, stepping aside to `<stem> (1).mp3` | `audioconvert::output_path` |
+| arguments | `-v error -nostdin -y -i <src> -vn -map_metadata 0 -c:a libmp3lame -b:a <n>k -id3v2_version 3 -f mp3 <part>` | `convert_args` (`-vn` drops a cover picture or video track; ID3 is 2.3, which every player reads) |
+
+| where the row lives | row | what it acts on |
+| --- | --- | --- |
+| app menu | *Tools → Convert to MP3…*, greyed out with the reason in its tooltip when no audio file is marked | the audio files in the selection |
+| side panel | *Added tools → Convert to MP3* (the group's heading now counts eight rows) | the selection, with a toast when none is marked |
+
+The window is the same shape as *Resize Image*: the file (or "N files, starting
+with …"), a source line (`M4A · 15.5 kB → MP3 · 192 kbps`), the four bitrate
+buttons — the selected one highlighted, because four identical plain buttons
+looked like a row that could not be set (the person's report: *"it will not let me
+select a bitrate"*) — the name the copy will get, and *Convert* / *Cancel*. A file that cannot
+be converted is named with its reason rather than quietly dropped, and the run
+goes on a worker thread one file at a time — thirty tracks do not start thirty
+ffmpeg processes. The MP3 is written to a `.part` file beside the target and
+renamed into place only once ffmpeg has finished, so a half-written file never
+takes the place of a good one, and the source is never touched: a converted copy
+is an addition, not a replacement (hence no *Replace the original* box).
+
+Proved by `--selftest` (168 checks, was 165):
+
+```
+PASS  the MP3 row takes audio files and names its copy after the source  (8 inputs taken, mp3/mp4 refused, holiday.m4a → holiday.mp3 at 320 kbps)
+PASS  a real m4a is converted to a playable MP3 beside it  (tone.m4a (15919 bytes) → tone.mp3 (42983 bytes))
+PASS  a second conversion steps aside instead of overwriting the first  (tone (1).mp3, both copies kept (42983 / 25846 bytes))
+```
+
+The second check makes its own one-second 440 Hz m4a with ffmpeg, converts it
+through `audioconvert::Convert` at 320 kbps, then reads the file **the plan
+named** back: it must start with an ID3 tag or an MP3 frame, `ffprobe` must call
+its audio stream `mp3`, the source's byte count must be unchanged, and no
+`.part` file may be left behind.
+
+### What it deliberately does not do
+
+* It does not touch the original. There is no *replace* box, because overwriting
+  an m4a with an mp3 of the same name would lose the source to a lossy copy.
+* It does not extract sound from a video container: an `mp4` in the selection is
+  named with that reason. Dropping a picture out of a film is not what a row
+  called *Convert to MP3* should do silently.
+* It does not resample, normalise or re-tag beyond copying the source's own
+  metadata; the tags ride across as they are.
+
+`mechanics.json` gains five values for the same table, each marked *added*, and
+the *Added tools* entry now reads eight rows.
+
+## This pass: Join Images (asked for by the person)
+
+The person's words: *"Join image - based on selected images join them together
+horizontally and save as a new file in the same folder"*, then *"add a second
+version for vertical joins "Join Images (V)" and rename the first "Join Images
+(H)""* — the inner pairs are his own labels.
+
+### What the original has, before anything was written
+
+Nothing. The same probe that found no *Resize Image* in `/usr/bin/dolphin` and
+`/usr/lib/libdolphinprivate.so.6` finds no *Join* row either; the original hands
+picture work to other programs, so there is no constant to measure and no
+function to decompile. Everything below is this build's own choice.
+
+### The rules the join keeps, and why
+
+| what | value | where it comes from |
+| --- | --- | --- |
+| fewest pictures | **2** — one picture has nothing to be joined to | `imagejoin::MIN_PICTURES` |
+| directions | **two rows**: (H) horizontal, the widths added up left to right; (V) vertical, the heights added up top to bottom | asked for in those words |
+| order | **the order the rows are drawn**: the marks are a `BTreeSet` of row indices, so `selected_paths` answers in view order (left to right in the icon grid, top to bottom in a list) | `Pane::selected_paths`; nothing is re-sorted by name |
+| canvas | (H) the **scaled** widths added up × the **tallest** picture; (V) the **widest** picture × the **scaled** heights added up | `imagejoin::plan`, `Direction` |
+| scaling | **every picture is brought to the join's common side**: (H) its height becomes the tallest picture's height, (V) its width becomes the widest picture's width, the other side following its own aspect ratio (`round(w·target/h)`, never under 1 px), resampled with **Catmull-Rom**. A picture already at that length is not touched | `imagejoin::join`, `Piece::to`, `drawn_size` / `keep_ratio` |
+| alignment | each picture is centred **across** the join — down the canvas for (H), across it for (V). With every piece drawn at the canvas's own length there this is 0 px; the canvas is still filled **white** (255, 255, 255, 255) first, so any sub-pixel rounding left at that edge reads as a hairline rather than black | `RgbaImage::from_pixel` before each `imageops::overlay` |
+| copy name | `<first stem>-joined.<first extension>` for (H), `<first stem>-joined-v.<first extension>` for (V), beside the first picture; each steps aside to `… (1).<ext>` | `imagejoin::output_path` + `Direction::suffix`, reusing `imageresize::step_aside` |
+| formats | the first picture's: **PNG, JPEG, WebP, BMP, TIFF** | `imageresize::write_picture`, so a join and a resize write the same way |
+| ceiling | **200 MP** on the finished canvas | `imageresize::MAX_MP` |
+| Exif orientation | applied before the picture is placed, so a sideways phone photograph goes in upright | `ImageDecoder::orientation` + `apply_orientation` |
+
+The pictures are scaled to one another at the person's request (*"should adjust
+the images so that the height matches the tallest image whilst preserving the
+aspect ratio before joining"*), so a row is one clean band and the small picture
+is no longer left sitting in a white trough. White rather than transparent
+because the copy can be a JPEG, and a JPEG would flatten whatever alpha the
+canvas had to the encoder's choice rather than this window's. A picture's header is read first for the plan (`imageresize::probe`),
+and the decoded picture is then refused if its size no longer matches — a file
+that changed between the two reads would otherwise be smeared across its
+neighbour.
+
+### Where it sits in the window
+
+| way in | row | acts on |
+| --- | --- | --- |
+| right-click, two or more pictures marked | **Join Images (H)** and **Join Images (V)** (below *Resize Image*, above *Convert to MP3*) | every picture in the selection |
+| app menu | *Tools → Join Images (H)* / *(V)*, greyed out with the reason in their tooltips below two pictures | the selection |
+| side panel | *Added tools → Join Images (H)* / *Join Images (V)* | the selection, with a toast when fewer than two are marked |
+
+There is no window: a row does the work and the new file appears selected in
+the folder, with the toast `N pictures joined side by side into <name>.` or
+`N pictures joined one above the other into <name>.` The *Added tools* group's
+heading now counts ten rows.
+
+The two directions name their copies differently (`-joined` and `-joined-v`)
+rather than sharing one name and stepping aside, so a row of pictures and a
+stack of the same ones can sit in one folder without either being pushed to
+`(1)` — a name is what tells them apart at a glance.
+
+### What was verified
+
+* `cargo build --release` succeeds; no new warnings.
+* `--selftest`: **175 of 175** checks pass. The five join ones read (the
+  arithmetic as it stood when the row was added is in the section's history; the
+  lines below are the scaling pass)
+
+      PASS  the marked pictures are laid out left to right, each brought to the tallest's height  (967×500, 400×300 drawn at 667×500 and 300×500 kept)
+      PASS  the joined picture is written beside the first, at the size planned  (967×500, the band filled edge to edge, 12350 bytes)
+      PASS  a second join steps aside instead of overwriting the first  (left-joined (1).png, both kept)
+      PASS  the vertical row stacks the same pictures, each brought to the widest's width  (400×967 stack, both directions kept apart by name, 11266 bytes)
+      PASS  one picture and a file that is not a picture are both refused, naming why  (Mark at least two pictures to join them. · notes.txt is not a picture)
+
+  The first check is the arithmetic for the 400×300 and 300×500 pair: the first
+  is drawn 667×500 (its height brought to the taller one, its width following
+  `400·500/300`), the second keeps 300×500, the canvas is 967×500, and the two
+  sit at x = 0 and x = 667, so neither is placed at its own former width; the second reads
+  pixels back out of the written file and requires the fixture's blue 128 at the
+  first corner, the seam and the far edge, top and bottom — no white left in the
+  band; the fourth does the same for the stack (400 wide, 300 then 667 down, the
+  narrower picture brought to the widest's 400) and proves the name is
+  `left-joined-v.png`; the third proves the naming steps aside; the last proves
+  a refusal names the file and writes nothing.
+* The whole path through the real window, three times over — the sizes below are
+  the ones that run produced, *before* the scaling pass (the same folder now
+  writes 967×500 and 400×967): a live run on a
+  private X display showing a folder of `alpha.png` 400×300 and `beta.png`
+  300×500, both marked. *Menu → Tools → Join Images (H)* produced
+  `alpha-joined.png` (700×500, 9.3 KiB) with the toast `2 pictures joined side by
+  side into alpha-joined.png.`; the side panel's *Added tools → Join Images (H)*
+  produced `alpha-joined (1).png`; *Menu → Tools → Join Images (V)* produced
+  `alpha-joined-v.png` (400×800, 9.7 KiB) with `2 pictures joined one above the
+  other into alpha-joined-v.png.` Each run selected the new file. The written
+  pixels were read back every time — each picture's own corner where the plan
+  put it, white in the room the shorter (or narrower) picture leaves — and the
+  two directions wrote two names into one folder without either stepping aside.
+  The captures are `checks/join/menu-tools-row.png`, `checks/join/menu-joined.png`,
+  `checks/join/sidebar-joined.png`, `checks/join/menu-vertical.png` and
+  `checks/join/sidebar-both-rows.png`; the run is `checks/join/selftest.txt`.
+
+### What it deliberately does not do
+
+* No choice of fit: the scaling is always *to the join's common side*, never a
+  crop to a fixed canvas, a letterbox, or a per-picture size.
+* No grid, no per-picture gaps or borders, and no window to choose any of them —
+  each row does one thing, which is easier to trust than a dialog with six
+  switches. Only the two directions exist, because those are the two asked for.
+* A GIF, SVG, ICO, HEIC or AVIF in the selection is refused with the file named,
+  rather than flattened to one frame or guessed at.
+
+`mechanics.json` gains five values for the same table, each marked *added*.
+
 ## The light palette (asked for by the person)
 
 The window had one palette, written as eighteen constants sampled from the
@@ -3453,6 +3662,39 @@ protocol itself. What is *added*, and what was measured:
 * **Drag in** — the files a drag carries are copied into the folder on screen,
   never overwritten: a taken name steps aside by the same rule pasting uses
   (`name (1).ext`). The Trash refuses drops.
+* **The item follows the pointer** (added, asked for: *"there should be a little
+  icon that moves with the mouse cursor indicating you are carrying a file"*) —
+  a 30 × 34 tile on the `Tooltip` layer, offset 12 × 10 from the pointer so it
+  never covers the row being aimed at: the item's own kind icon on a toolbar
+  plate with an accent edge, a second plate behind it when more than one item is
+  carried, and the count in a 15 px accent badge. The pointer also becomes
+  `Grabbing` for the duration. Painted on that layer because the pane's
+  `ScrollArea` would otherwise clip it at the view's edge.
+* **A row drag no longer scrolls the view** (bug, fixed). The pane's
+  `ScrollArea` registers its whole rect with `Sense::drag()` *before* the rows
+  (egui does that for touch drag-scrolling), and a row that sensed only clicks
+  left that drag to the area — so pressing a row and moving scrolled the list
+  under the pointer instead of carrying the item. All four views' rows now take
+  `Sense::click_and_drag()`, which makes the row the widget egui reports as
+  dragged (`hits.drag` is the topmost drag-sensing widget), so the area is never
+  dragged. Clicks, double clicks, inline rename and the middle-click tab row all
+  still work: egui only calls a press a drag past its own threshold.
+* **Dropping onto a folder in the same view** (added, asked for) — an item
+  dragged out of the list and let go over a folder row is **moved** into it, the
+  way the original's own in-window drags behave; **Ctrl** held at the drop makes
+  a copy instead. The folder under the pointer is ringed in the accent colour
+  while the drag is held over it (`Pane::drop_tick`), and the drop names that row
+  and no other: a file row takes nothing, and neither does a folder that is
+  itself carried or sits inside one that is — `copymove::plan` skips both, so the
+  ring must not promise them either (`Pane::drop_target`). Letting go anywhere
+  else, or **Escape**, puts the drag down and the items stay where they were.
+  The move is `copymove::run`, the same work *Move To…* does, so a drop and the
+  menu cannot disagree about a taken name or a cross-disk move (`EXDEV` becomes
+  copy-then-remove). Rows record their own rects each frame (`Pane::row_hits`)
+  because a row cannot see the other rows' geometry while it is being drawn.
+  A drag carried **out of the window** is still handed to another program: the
+  in-view drop only ever applies inside the window's own rect, and the
+  hand-over starts the moment the pointer leaves it.
 * **No grab.** The window being dragged from already holds the pointer for the
   duration of the button press, so a second X connection cannot take a grab; the
   drag polls `QueryPointer` (`pointer.mask`, buttons 1–3) instead. That is also
@@ -3488,6 +3730,97 @@ Added, since Dolphin gets this from its thumbnailers and this build has none:
   the way the archive tools fall back when `zip` is missing.
 * The frame is cached under the same key as a picture thumbnail (path, modified
   time, size), so switching views or coming back to the folder costs nothing.
+
+## An SVG shows itself
+
+Added: an `.svg` file used to draw its kind icon, because an SVG is text rather
+than pixels and the `image` crate has no decoder for it. It now previews like a
+picture.
+
+* **What rasterises it**: `resvg` + `usvg`, pure Rust, linked into the binary.
+  A C library (`librsvg`) would have to be installed on every tarball user's
+  machine; this is the same reason the archive tools prefer a Rust crate to a
+  shared library. `text` is on so an SVG that writes words draws them (the font
+  index is built lazily, only when a file actually has `<text>`), and `svgz`
+  reads the gzipped form, which is how the Breeze icon themes ship.
+* **The size it draws at is the caller's, not the file's.** `decode_picture_at`
+  takes an edge and the renderer scales the vector to it: a tile asks for its
+  own thumbnail size (`job.size.max(64)`), the viewer asks for **2048**
+  (`gallery::SVG_VIEWER_EDGE`, not `BIG_MAX_EDGE` — 4096 px of texture from a
+  24 px icon is 64 MB for a picture drawn at window size), and anything with no
+  size of its own gets `fsutil::SVG_EDGE` = 1024. Rendering at the tile size is
+  what keeps a zoomed grid sharp; upscaling a small raster would not.
+* **`tiny-skia` paints premultiplied**, so the buffer is un-premultiplied before
+  it becomes an `image::RgbaImage`. Without that every translucent edge comes out
+  dark, and the PNG the preview cache writes carries the same error.
+* **The shape comes from the root tag**: `fsutil::svg_size_of` reads `width` and
+  `height` when they are px (or unitless), else the `viewBox`, else answers
+  nothing — a percentage or a `cm` is not a pixel count, and the tile then keeps
+  the square it had. `search::probe_image_size` asks it before the magic-number
+  branches, because an SVG has no magic to sniff.
+* **`svgz` had to be added to `kind_for`'s image list** as well: without it the
+  file was classified `File`, so `has_preview()` was false and the preview never
+  even asked for — the two lists are the same fact written twice.
+* **A refusal is not an error**: over `SVG_MAX_BYTES` (8 MiB), malformed, or an
+  invalid size, the file keeps its kind icon, exactly as a video without `ffmpeg`
+  does. The thumbnail cache key is unchanged (path, mtime in ns, byte length,
+  size), so a PNG written from an SVG invalidates like any other preview.
+* `--selftest` holds both halves: a 120 × 60 red plate must rasterise to
+  1024 × 512 with the fill intact and tile at 64 × 32, and the root-tag reader
+  is checked on `width`/`height`, on a `viewBox` behind a percentage width, and
+  on a centimetre that must not be read as pixels.
+
+## Two builds: the platform layer and the Windows one
+
+Added: the app ships as a Linux tarball and a Windows zip, built from the same
+tag by the same workflow.
+
+* **`src/platform.rs` owns every difference** and nothing else in the tree asks
+  which OS it is on: `file_mode`, `owner`, `is_executable`, `set_executable`,
+  `free_space`, `mounts`, `network_places`, `symlink`, `writable`,
+  `move_to_trash`, `open_with_default`, `open_terminal`, `open_url`, plus
+  `home`, `config_home`, `cache_home` and the two capability constants
+  (`CAN_SELF_UPDATE`, `IS_LINUX`). The Linux bodies are the code that used to sit
+  in `fsutil`, so no behaviour moved; the Windows ones are the platform's own
+  calls.
+* **Windows answers with the platform, not with a stub where the platform has an
+  answer**: Delete is `SHFileOperationW` with `FOF_ALLOWUNDO` (the Recycle Bin),
+  free space is `GetDiskFreeSpaceExW`, the drive list is `GetLogicalDrives` +
+  `GetDriveTypeW`, *Open* and *Open Terminal* and the release page are
+  `ShellExecuteW`, a symlink is `std::os::windows::fs::symlink_dir/file`, and
+  "can I write here" is a probe file, because there is no `access(2)` for a
+  folder. `libc` moved to `[target.'cfg(unix)'.dependencies]` and `windows-sys`
+  to the Windows one, so neither build carries the other's bindings.
+* **Where there is no answer, the app says so** instead of inventing one: the
+  Properties window has no Owner row (no uid), the mode column shows `644`/`444`
+  (writable or read-only), the freedesktop Trash view stays empty because the
+  Recycle Bin is not a folder, and *Check for Updates…* offers the release page
+  — Windows holds the image it is running from, so `install_archive` would fail
+  where Linux's rename-over succeeds.
+* **A path without its drive prefix lists nothing.** `tidy_path` rebuilt every
+  absolute path from `/`, so `C:\Users\me` became `\Users\me` — relative to
+  whatever drive the process last used — and the location bar, a shortcut, or a
+  dropped folder all landed on an empty listing. It now keeps `Component::Prefix`
+  and `Component::RootDir` as they come, and `Pane::breadcrumbs` is written from
+  `Path::ancestors` instead of a hand-built `/`, which is what makes the crumbs
+  read `C:` → `Users` → `me` there.
+* **`--selftest` is the proof on both systems.** The checks that cannot apply are
+  reported as `SKIP` with the reason (the freedesktop Trash, the `.desktop`
+  document catalog, the tarball self-install, the recent-files list), and the
+  ones that are platform-shaped assert the platform: `tidy_path` keeps its drive,
+  the release reply is matched against `update::asset_name`, and the disk-usage
+  walk expects the link's own entry size only when the link could be made. On
+  this machine the Windows exe runs under wine: `WINEPREFIX=… wine
+  dolphincraft.exe --selftest` passes.
+* **The exe is linked with `-C target-feature=+crt-static`** (`RUSTFLAGS` in the
+  Windows job), or it imports `VCRUNTIME140.dll`, which a clean Windows does not
+  have. The workflow greps the built exe for that string and for `api-ms-win-crt`
+  and fails the job if either is there, and `packaging/windows-zip.sh` refuses to
+  package an exe that carries them.
+* `packaging/windows-zip.sh <version> x86_64 [exe]` writes
+  `dist/dolphincraft-<version>-x86_64-windows.zip` (`dolphincraft.exe`, README,
+  LICENSE, `HOW TO RUN.txt`) and its `.sha256`. It uses `zip`, `7z` or python for
+  the archive, so it runs unchanged on the Windows runner.
 
 ## Create New: a folder or an empty text file (asked for by the person)
 
@@ -3903,3 +4236,149 @@ own `current_name`, and a cancel answered response 1. On the live session after
 `dolphincraft --pick open --dir /tmp/picktest --title "Live routing check"
 --filter Images:*.png` — the client's options as this build's arguments — and
 answered 1 when the window was put away.
+
+## The system clipboard: copy goes out, paste comes in (asked for by the person)
+
+The person's words: *"this should be a general capability not hard wired to these
+2 apps."* Copying used to fill only `state::Clipboard` — a list inside the process
+— so a copied file could not leave the window, and nothing copied elsewhere could
+come in. `src/clipboard.rs` makes it the desktop's clipboard; `Request::Copy`,
+`Cut` and `Paste` in `main.rs` go through it.
+
+- On copy or cut the window takes the X `CLIPBOARD` selection with a 1x1 helper
+  window and serves it from a thread until another program takes it (its
+  `SelectionClear` ends the thread). Offered targets: `text/uri-list`,
+  `UTF8_STRING`, `text/plain`, `text/plain;charset=utf-8` and
+  `x-special/gnome-copied-files`, whose first line is `copy` or `cut` — the only
+  form that carries "move" between programs. A list over 96 KB goes out with
+  `INCR`, the same chunking the drag uses.
+- Paste asks the *system* clipboard first (`x-special` → `text/uri-list` →
+  `UTF8_STRING`, 700 ms cap, `INCR` reads) and falls back to the internal list, so
+  a file copied in Dolphin or anywhere else lands in the folder on screen.
+- Plain text is accepted as well: an absolute path and a `file://` address mean
+  the same thing to `parse_paths`.
+
+Measured on this machine (KWin 6.8, Xwayland 24.1) with `wl-paste` from a Wayland
+client while the window held the clipboard:
+
+| target | arrives on the Wayland side |
+| --- | --- |
+| `text/uri-list` | yes — `file:///home/…/bridge%20probe.png` |
+| `x-special/gnome-copied-files` | yes — `copy` and the address |
+| `text/plain;charset=utf-8` | yes — the plain path |
+| `text/plain` | listed by the bridge, but the read comes back empty |
+
+That last row is the bridge's own mapping rather than the served list, and nothing
+that takes a *file* asks for it: browsers and GTK ask `text/uri-list` or the
+charset form.
+
+**Why this matters for where a drag can land.** KWin's Xwayland drag bridge
+(`kwin/src/xwayland/dnd.h`) states what it implements: *"start and end Wl native
+client drags (Wl -> Xwl)"*. A drag that starts in an X11 window therefore cannot
+be received by a Wayland-native one — a browser, for instance — while the
+clipboard is bridged in **both** directions. Copy here, paste there is the route
+that works; the old comment in `dragout.rs` claiming "both directions" was wrong
+and is corrected.
+
+Proved: `cargo test --release clipboard` runs
+`the_clipboard_round_trips_through_x` (takes `CLIPBOARD` on the live display,
+reads it back — two paths and the cut intent intact) plus
+`hold_the_clipboard_for_inspection`, `#[ignore]`d, which holds the selection for
+20 s so `wl-paste -l` can be pointed at it; that is how the table above was read.
+
+## The pointer on the window (reported by the person: "the mouse pointer is very small")
+
+The window had no cursor of its own. winit's X11 backend starts out holding
+`Named(CursorIcon::Default)` and its `set_cursor` returns early when the icon
+asked for equals the one it already holds (`winit-0.30.13/src/platform_impl/
+linux/x11/window.rs`), and egui only ever *asks* for `Default` on a plain pane —
+so `XDefineCursor` was never called, the window inherited the root window's
+cursor, and what the person pointed with was not the theme's arrow at all:
+
+* a bare X server (Xvfb) hands back its 16 px core arrow;
+* this desktop is `Scale: 2` in kscreen (`Xft.dpi 192`), and KWin's Xwayland
+  root arrow is the unscaled one — small next to every Wayland-native window,
+  which draws the theme cursor at `48` px.
+
+`App::cursor_setup` (`app/src/main.rs`, at the end of `App::update`) fixes it
+once, on the first frame the pointer is over the window: `CursorIcon::None` for
+one frame, then `CursorIcon::Default`. The hide/show pair is the one winit path
+that *reloads* the cursor — `set_cursor_visible(true)` passes the held
+`selected_cursor` to `set_cursor_icon` unconditionally, so libXcursor loads
+`Xcursor.theme` at `Xcursor.size` instead of the call being skipped. It sits at
+the end of the frame so a widget's own `on_hover_cursor` cannot overwrite the
+step, and asks for a repaint, because the window otherwise sleeps until the next
+mouse move and the second half of the pair would wait for one.
+
+Measured here: `Xcursor.size 48`, `Xcursor.theme breeze_cursors`; libXcursor
+answers `default` at 48 with the theme's 64 px image (probed through
+`XcursorLibraryLoadImages`), so the desktop's own X11 cursors are what this
+window now gets. Under `Xvfb :99` before the change `XFixesGetCursorImage`
+reported `16 x 16` (the core arrow) with the pointer over the window; after it
+reports `24 x 24`, named `default` (scale 1, so 24 is the right size there).
+`--selftest`: 170 PASS, all checks passed.
+
+## What is inside a folder, written on the folder (asked for: "labels onto the folders including the size … the number of files and subfolders")
+
+The icon view's folder tiles carry three numbers on the folder's **front face**:
+the total size below it, the file count, the sub-folder count. Two design facts
+were measured on the way there, and both are the reason the first attempt was
+thrown away:
+
+- **A caption under the name does not fit.** At the factory zoom the icons view
+  draws 64 px pictures in cells 72 px wide (`icon_cell_width(64, 1.0)` =
+  `max(thumb 64, label_floor 48) + 2 × ICON_CELL_PAD 4`), which leaves the caption
+  `rect.width() - 6` = **66 px** of text room. `3 files · 2 folders` measured at
+  the 12 px caption font needs ~95 px, so it elided to `3 files · 2 f…` on every
+  tile. Three short lines under the name fitted the width and cost 50 px of row
+  height instead — which is why the numbers went **on the folder**.
+- **The folder's face is a rectangle the drawing already knows.** `draw_folder`
+  insets the body by 5 % of the icon's width on each side, 22 % of its height from
+  the top (the tab sits above it) and 8 % from the bottom: at 64 px the plate is
+  **57.6 × 44.8 px**. `theme::folder_face` returns that rect and `draw_folder`
+  fills the same one, so the writing and the plate cannot drift.
+
+The words are **sized in proportion to the folder**, 12.5 % of the tile's height:
+8 px on the default 64 px tile, 16 px at 128 px, 25 px at 200 px, 32 px at 256 px.
+The line pitch is `1.34 x px`, and the writing rect is the face inset by 8 % of its
+width and 8 % of its height — 48.4 x 37.6 px at a 64 px tile, 193.5 x 150.5 px at
+256. Every tile at one zoom therefore carries the same size (the row reads as one
+block), and the block fills the face the same way at every zoom. Under 6 px —
+a tile smaller than about 48 px — the letters are a smudge and the folder keeps
+its plain icon. Nothing is forced to fit: a line wider than the writing rect goes
+through the label's own `fit_left` and ends in an ellipsis, and the tooltip
+carries the whole sentence. The lines are **left justified** on one margin, so the
+three read as a column of figures; `Empty` is left justified there too.
+
+Three corrections were made to this label, and all three are the person's words:
+
+- *"the font size should not vary"* — the first cut solved the size from the face
+  by the extension label's rule (6–15 px), which gave 9.6 px on a 64 px folder.
+  The constant that replaced it (9 px everywhere) held a row level but stayed 9 px
+  on a 200 px folder.
+- *"when the folders are bigger, the text size is not updated"* — hence the ratio
+  in `FOLDER_FACE_RATIO`. It is the one rule that satisfies both: same size across
+  a row, bigger words on a bigger tile.
+- *"slightly smaller to give a bit more buffer space to the edge of the folder"* —
+  the ratio came down from 14 % to **12.5 %**, and the writing rect's side inset
+  went from 6 % to 8 % of the face's width. The rule is unchanged; only the two
+  numbers move, so every zoom keeps its margin instead of the block ending on the
+  plate's own edge.
+
+The counting itself:
+
+| rule | value |
+| --- | --- |
+| span | recursive: every file and every sub-folder at every depth |
+| links | not followed — `DirEntry::metadata` reports the link, so a link to a folder counts as one entry, never as its target's contents |
+| unreadable entry | adds nothing, never fails the total |
+| thread | two worker threads behind one queue; `FolderInfo::get` queues on first ask and answers `None` until the walk lands, so no frame ever waits on a disk |
+| kept for | the session, keyed by path |
+| rescanned when | the folder's own mtime (ns) moves, i.e. an entry was added, removed or renamed; the old answer is shown until the new one arrives |
+| caption | `3.3 MiB` / `3 files` / `2 folders`, singulars honest; one word — **Empty** — for a folder with nothing in it |
+| ink | literal `(26, 32, 38)`: the plate is blue in both palettes and `c(..)` would flip the words to near-white in light mode |
+| switch | *Settings → Previews and sizes → Size and contents under folders* (`config.folder_info`, on by default) |
+
+`--selftest` holds the walk (16 bytes / 3 files / 2 folders in a known tree), the
+wording (singulars, `Empty`), the mtime invalidation, and the fit: 9.6 px words on
+a 64 px face, and no label at all on a 16 px one.

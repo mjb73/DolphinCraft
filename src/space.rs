@@ -14,7 +14,6 @@
 //! Nothing is launched and nothing needs installing.
 
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -216,7 +215,7 @@ fn walk(
                 is_dir: false,
                 size,
                 items: 1,
-                kind: crate::fsutil::kind_of(&path, false, md.permissions().mode()),
+                kind: crate::fsutil::kind_of(&path, false, crate::platform::file_mode(&md)),
             };
             if depth == 0 {
                 on_child(row.clone());

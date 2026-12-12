@@ -202,10 +202,7 @@ pub fn writable(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    match std::ffi::CString::new(dir.as_os_str().to_string_lossy().as_bytes()) {
-        Ok(path) => unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) == 0 },
-        Err(_) => false,
-    }
+    crate::platform::writable(dir)
 }
 
 fn same_folder(a: &Path, b: &Path) -> bool {
@@ -350,7 +347,7 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
         // A link whose target is gone cannot be copied as a file; keeping the
         // link itself is what a copy should do.
         match std::fs::read_link(from) {
-            Ok(target) => std::os::unix::fs::symlink(target, to),
+            Ok(target) => crate::platform::symlink(&target, to, false),
             Err(_) => std::fs::copy(from, to).map(|_| ()),
         }
     } else {
@@ -368,7 +365,9 @@ pub fn run(plan: &Plan, mode: Mode) -> Outcome {
             Mode::Copy => copy_tree(&step.from, &step.to),
             Mode::Move => match std::fs::rename(&step.from, &step.to) {
                 Ok(()) => Ok(()),
-                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                // `EXDEV` on Linux, `ERROR_NOT_SAME_DEVICE` on Windows: the
+                // standard library names both, so no `libc` under this check.
+                Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
                     copy_tree(&step.from, &step.to).and_then(|_| {
                         if step.from.is_dir() {
                             std::fs::remove_dir_all(&step.from)
