@@ -1974,6 +1974,53 @@ interested in it that day.
 
 `mechanics.json` repeats these numbers under the `prompt` group.
 
+## The picture details panel: one scroll bar, a settings card, Ctrl+wheel
+
+Asked for by the person: *"the text prompt does not entirely fit in the space
+allotted"* and *"a much nicer formatted area with all the settings along with
+the prompt that is scalable in the usual fashion with control + scroll wheel"*.
+
+**What it does now** (`app/src/gallery.rs`, `Viewer.info_scale`, `prompt_panel_filled`):
+
+* **One scroll bar for the whole panel.** The panel's contents sit in a
+  `ScrollArea` with `ScrollBarVisibility::AlwaysVisible`, and the prompt and the
+  negative prompt are drawn by `selectable::text_block_scaled(.., None, ..)` —
+  laid out at their full height instead of in a 150 px box of their own. The old
+  shape was a second scroll box inside a panel with no scroll bar at all, so the
+  end of a long prompt could not be reached. The bar is drawn even when the
+  content fits, because a panel that quietly runs off its own bottom edge reads
+  as cut-off text.
+* **The settings are a card, not a stack of lines.** `settings_card` measures the
+  longest label at the current scale, gives the values the rest of the width and
+  *wraps* them (a model name is routinely wider than the panel), with a hairline
+  between rows. A section name sits over each part — `SETTINGS`, `PROMPT`,
+  `NEGATIVE PROMPT` — in 9.5 px faint capitals.
+* **The title row says what it holds.** The fold row reads *Prompt & settings* in
+  the viewer and stays *Prompt* in the file view's information panel, which is
+  the same block with `fill = false` — the same fold, the same buttons, the same
+  150 px capped box as before.
+* **Ctrl and the wheel scale the words.** `INFO_SCALE_STEP` = 1.12 per notch,
+  clamped to 0.8 – 2.4 by `clamp_info_scale`, kept as `config.info_scale` and
+  written out with the rest of the settings. The gesture acts only while the
+  pointer is over the panel; the wheel events are removed from that frame so the
+  panel's scroll bar does not also move, and the picture's own zoom is skipped
+  while the pointer is over the panel (it used to zoom the picture *through* the
+  panel).
+* **The panel widens with its words.** `info_panel_rect(canvas, scale)` is the
+  single answer to where the panel is — width `INFO_PANEL_W` (340 px) × scale,
+  capped at the canvas width less 20 px — so a 240 % panel is 816 px wide, not
+  20 px type crushed into a 312 px column. The readout in the title row says the
+  percentage so the gesture is discoverable.
+* **The panel's wheel state is its own** (`Viewer.info_wheel`), so scaling the
+  words and zooming the picture cannot eat each other's notches.
+
+`--selftest` holds it: *"the details panel lays the whole prompt out, and scales
+with Ctrl and the wheel"* (24 prompt lines laid out at 636 px in a 344 px column,
+1025 px at 160 %, where a 150 px cap could not have reported either) and *"the
+details panel widens with its scale and stays inside the canvas"* (340 px at
+100 %, 612 px at 180 %, a fitted 300 px in a 320 px window, and the clamp's
+fallbacks).
+
 ## The picture details panel starts closed (asked for by the person)
 
 The person's words: *"the picture details panel should be closed by default."*
@@ -4166,28 +4213,51 @@ the template and family-glob exclusions), the settings round-trip through the
 JSON file, and the two kinds of creation — a real VectorCraft document read back
 as JSON, and an unknown application's type falling back to an empty file.
 
-**Clicking the marked item again renames it.** The person's words: *"if you
-highlight a file and then click it again the app should interpret this as a
-request for renaming the file"* — Explorer's and Finder's own rule. One place
-answers it, `views::handle_row_interaction`, which every view (details, icons,
-compact and the wall) goes through, so the four cannot drift; the decision itself
-is `views::click_asks_for_rename(marked, plain, double, pictures)`. Four things
-have to hold:
+**One plain click per step: mark, rename, close, let go.** The person's rule, as
+they put it: *"1st click select, 2nd click rename (edit), 3rd click close rename
+edit, 4th click de-select"* — Explorer's and Finder's way, walked one step at a
+time. `views::handle_row_interaction` is the one place that answers it, and every
+view goes through it (details, icons, compact), so the four cannot drift. The
+decision is `views::next_click_stage(previous, path, marked)`:
 
-* **`marked`** is the mark *as it stood before the press*, one item and it is this
-  one — so the press that marks a file is never the press that renames it, and a
-  plain click that collapses a multiple mark only collapses it.
-* **`plain`** — no Shift, no Ctrl; those extend the mark.
-* **not `double`** — a double click still opens the file or folder, which is why
-  the rename is `!resp.double_clicked()` in the same frame the click is read. A
-  quick second click therefore opens, and a slower one (past egui's double-click
-  window) renames.
-* **not `pictures`** — the picture wall draws captions, not the name field, so the
-  row would set an editor nothing renders.
+* **The cycle remembers the item by path**, not by row number
+  (`Pane::click_cycle: Option<(PathBuf, u8)>`): a folder change, a new search or a
+  deleted file renumbers every row, and the fourth click on one file must never
+  arrive as the second click on another.
+* **1 — mark.** `select_single`, nothing else.
+* **2 — rename.** The same `rename_editor` every view draws, opened with the whole
+  name selected.
+* **3 — close the edit.** The field goes and *what was typed in it is kept*
+  (`commit_rename` → `renamed_to` → `Request::Rename`), which is what a click away
+  from a name means. The row stays marked.
+* **4 — let go.** The edit closed the same way, then `clear_selection`, and the
+  cycle is forgotten: the fifth click starts again at the mark.
+* **Not part of the cycle:** Shift and Ctrl clicks (they extend or toggle the mark),
+  a double click (it opens — and it forgets the cycle, so the next plain click
+  starts again), the file dialog's rows (`ViewCtx::pick`), and the picture wall
+  (its captions are drawn, not edited).
+* **A row already marked takes step 2 on its first click** — an item reached by the
+  arrow keys is marked without any click, so the click that lands on it is a click
+  on the name, exactly as it behaved before the cycle existed.
+* **A press on the view's own empty space ends the cycle** along with the marking,
+  so coming back to a row starts at step 1 again.
 
-The field is the one every view draws (`rename_editor`), with the whole name
-selected, and `--selftest` holds the truth table (`a second click on the marked
-item is a rename, not a double click and not a fresh mark`).
+`--selftest` walks the four steps and then round again (*plain clicks on one item
+walk mark, rename, close, let go*), checks that another item's half-walked cycle is
+not picked up, and holds `renamed_to`'s rule (*closing the name field keeps a
+changed name and asks for nothing else*).
+
+Photographed under `Xvfb :97`, one plain click per step with the pointer left on the
+row, reading the status bar back with `tesseract`:
+
+| view | 1st click | 2nd click | 3rd click | 4th click |
+| --- | --- | --- | --- | --- |
+| details, `alpha.txt` | *1 file selected (6 B)* | name field, whole name selected | field gone, row still marked | *3 files (18 B)* |
+| icons, folder `sub` | *1 folder selected* | name field, name selected | field gone, cell still marked | *1 folder, 3 files (18 B)* |
+| compact, folder `sub` | *1 folder selected* | name field, name selected | field gone, cell still marked | *1 folder, 3 files (18 B)* |
+
+A double click still opens: two clicks on `sub` in the icon view put the breadcrumb
+at `…/deselect-demo/sub`.
 
 ## The desktop's file manager: `org.freedesktop.FileManager1`
 
@@ -4471,3 +4541,161 @@ The counting itself:
 `--selftest` holds the walk (16 bytes / 3 files / 2 folders in a known tree), the
 wording (singulars, `Empty`), the mtime invalidation, and the fit: 9.6 px words on
 a 64 px face, and no label at all on a 16 px one.
+
+
+## The Rotate Image rows, and the tool list without Quick Look and Disk Space
+
+Asked for by the person: *"the tools quick look and disk space can be removed. In
+their place I'd like a clockwise rotate tool and an anti-clockwise tool for
+images — put those tools that are image related in the list"*. So the request
+was two changes to the *Added tools* table (`ADDED_TOOLS`, `app/src/main.rs`),
+not to the app's reach:
+
+* **Quick Look and Disk Space left the list; neither feature left the window.**
+  Quick Look still opens on **Space** (`Key::Space` in the main view) and from
+  the *Quick Look* button at the foot of the information panel; *Manage Disk
+  Space Usage…* is still the first row of *Tools*. The list is a shortcut list,
+  not the feature set — a row removed there is a row you no longer have to scroll
+  past.
+* **Rotate Image (CW)** and **Rotate Image (CCW)** took their place, and sit with
+  the other picture tools — after *Resize Image*, before *Join Images (H)/(V)* —
+  in the side panel's group and in *Tools* alike, because both lists are drawn
+  from the same table.
+* **The group still counts ten rows**, read from `ADDED_TOOLS.len()`: Duplicates,
+  Find in Files, Bulk Rename, Compress, Resize Image, Rotate Image (CW), Rotate
+  Image (CCW), Join Images (H), Join Images (V), Convert to MP3.
+
+The turn itself is `app/src/imagerotate.rs`, built the way every picture tool
+here is: the same formats (`imageresize::SUPPORTED`), the same Exif-upright
+reading, the same writer (`imageresize::write_picture`) and the same
+step-aside naming (`imageresize::step_aside`). Two rules are its own:
+
+| rule | value |
+| --- | --- |
+| the turn | exactly a quarter: `DynamicImage::rotate90` clockwise, `rotate270` anti-clockwise, so no pixel is invented |
+| the copy's name | `<stem>-rotated-cw.<ext>` / `<stem>-rotated-ccw.<ext>` beside the source, stepping aside to `(1)`; the two directions never share a base name, so turning one picture both ways leaves both copies |
+| the format | the picture's own — PNG, JPEG, WebP, BMP, TIFF — at `imageresize::DEFAULT_QUALITY` (90) for JPEG |
+| a sideways photograph | `apply_orientation` first, so the copy is what the viewer showed plus one quarter turn |
+| the batch | every marked picture, one file each, in one press; no window to fill in, the first copy comes back selected, and the toast says how many were written and how many could not be |
+
+Where it sits in the window:
+
+| way in | row | acts on |
+| --- | --- | --- |
+| right-click, a picture marked | **Rotate Image (CW)** / **Rotate Image (CCW)** (below *Resize Image…*, above *Join Images*) | every picture in the selection |
+| app menu | *Tools → Rotate Image (CW)* / *(CCW)*, greyed out with the reason in their tooltips when no picture is marked | the selection |
+| side panel | *Added tools → Rotate Image (CW)* / *(CCW)* | the selection, with a toast when none is marked |
+
+### What was verified
+
+* `cargo build --release` succeeds; no new warnings from `imagerotate.rs`.
+* `--selftest`: **185 of 185** checks pass, three of them new —
+  *"a clockwise turn swaps the sides and runs the top edge down the right"*
+  (40×80 → 80×40, six pixels read back against the source's own `(y, h−1−x)`),
+  *"the anti-clockwise turn is the other way, and the two copies never collide"*
+  (the `(w−1−y, x)` reading, and the clockwise copy turned half a turn equal to
+  the anti-clockwise one), and *"a file that is not a picture is refused by name,
+  and nothing is written"*.
+* Photographed under `Xvfb :99` with a copy of the settings: *Tools* lists
+  Manage Disk Space Usage…, Compress…, Extract…, Resize Image…, **Rotate Image
+  (CW)**, **Rotate Image (CCW)**, Join Images (H), Join Images (V) — and no
+  Quick Look row; the side panel's *Added tools (10)* heading opens on the ten
+  rows above, Quick Look and Disk Space gone from it.
+
+
+## A press on the empty space lets go of the marking (reported by the person)
+
+*"If I click on an empty space it should de-select. It does not do this."* It was
+true: the view's own background — `Id::new(("dir_background", pane.id))` in
+`Pane::ui` — existed only for the *Create New* right-click menu, so a left press
+that landed between the items did nothing at all and a marked file stayed marked.
+
+`Pane::clear_selection` (`app/src/state.rs`) is the rule. **The press itself is the
+evidence, not the background widget's `Response`.** The first cut used
+`bg.clicked()`, and it was not robust: the rows' own widgets and the scroll area
+sit above the background, so which of them egui hands a press to depends on the
+view and on what is under the pointer — a press on the 2 px gap between two icon
+cells reached the neighbouring cell, so the gap selected instead of letting go.
+Now `Pane::ui` answers from the pointer:
+
+* `Pane::view_area` is the scroll area's own viewport (`ScrollAreaOutput::inner_rect`,
+  scroll bars excluded), recorded by each of the four views at the end of its draw —
+  icon, compact, details and the picture wall. Everything drawn *before* the scroll
+  area (the details header, the picture options bar, the gallery bar) is therefore
+  outside it, and a press there is never a press on the view.
+* `views::press_is_empty_space(pos, area, rows)` (`app/src/views.rs`) is the whole
+  rule: inside that viewport, and on none of the rects the view recorded in
+  `Pane::row_hits` — the same rects the drag-and-drop hit test uses, so a press the
+  view treats as "on an item" for a drag is never a press that lets the marking go.
+  A row's rect is grown by a pixel, because a press on a cell's own edge is a press
+  on the cell.
+* **A press that belongs to a menu or a window is never a press on the view**:
+  `egui::Popup::is_any_open` and `Context::layer_id_at` both have to agree that
+  nothing is on top. `layer_id_at` answers `None` for the window's own background
+  layer (the panels are not egui areas), which is why `None` counts as clear — the
+  first attempt compared it with `Some(ui.layer_id())`, never matched, and cleared
+  nothing at all.
+* **Every mark goes; the cursor and the anchor stay.** A press on empty space ends
+  the *marking*, not the place the keyboard was walking from, so the arrow keys
+  carry on from the row that was current.
+* **An open inline rename closes with the marks** (`Pane::rename = None`), and a
+  press on a row still keeps its own click, double click, Shift/Ctrl mark and drag.
+* **All four views and both panes get it from one place**: the check sits once in
+  `Pane::ui`, after the views have drawn and after `drop_tick`. The Trash gets it
+  the same way, alongside its *Empty Trash* background menu.
+
+`--selftest` holds it twice — *"a press on the view's empty space lets go of the
+marking, and the cursor stays"* (two rows marked, both let go, the cursor unchanged,
+a second press with nothing marked answering `false`) and *"a press on empty space
+is told apart from a press on a row"* (above, below and beside the rows are empty;
+on a row, on a row's corner, and outside the viewport are not).
+
+Photographed under `Xvfb :97` with a copy of the settings, reading the status bar
+back with `tesseract`:
+
+| folder, view | press | status bar |
+| --- | --- | --- |
+| 3 files, details | first row (400, 130) | *1 file selected (6 B)* |
+| 3 files, details | empty space (700, 700) | *3 files (18 B)* — let go |
+| 3 files, icon grid | first tile (300, 200) | *1 file selected (6 B)* |
+| 3 files, icon grid | empty space beside the grid (800, 200) | *3 files (18 B)* — let go |
+| 4 pictures, picture wall | a card | *1 file selected (1.0 KiB)* |
+| 20 files, details | the list fills the window, so (700, 700) is a row | selects that row — there is no empty space to press |
+
+The negative case that matters most: a right-click on a marked file, then a press on
+*Properties* in that menu, leaves the file marked (*1 file selected (6 B)*) — the
+menu's own layer keeps the press from reaching the view's rule.
+
+### The background menu is opened the same way (reported next)
+
+*"Right clicking in an empty space does not always give the context menu."* The
+same fault as the deselect, in the other direction: `bg.context_menu()` asks the
+background *widget* whether it was right-clicked, and the rows and the scroll area
+sit above it, so a right-click that landed on the 2 px gap between cells, on the
+strip right of the last cell of a row, or anywhere the scroll area's own widget
+covers, opened nothing.
+
+The fix is one rule shared with the deselect: the pointer is the evidence.
+
+* The background widget is still registered **before** the rows (`Id::new(("dir_background"/"trash_background", pane.id))`), so a row keeps its own presses and its own item menu.
+* The menu is now shown **after** the views have drawn, from
+  `egui::Popup::menu(&bg).at_pointer_fixed()` with the open state set explicitly:
+  `SetOpenCommand::Bool(true)` when the secondary click landed on empty space by
+  the same `press_is_empty_space` test, `Bool(false)` on a plain press on the
+  background, and `None` otherwise so the popup's own memory keeps the state.
+  `bg.secondary_clicked()` remains as the fallback for the case the test cannot see —
+  a folder with nothing in it has no viewport to test against, and there the
+  background widget is the only thing under the pointer anyway.
+* Both menus keep their content: a folder's is the original's *Create New* menu, the
+  Trash's is *Empty Trash* alone (`FUN_0018db20`).
+* Marking is untouched by a right-click: the rule above only reacts to a *primary*
+  press, so the folder menu opens *with* the file still marked (Cut/Copy enabled),
+  which is what the original does.
+
+Photographed under `Xvfb :97`: right-click on the 60 px strip right of the last icon
+of a full 20-file grid opened *View / Sort By / Refresh / Cut / Copy / Paste / Create
+New / Copy Location / Open in Terminal*; right-click on empty space in an empty
+folder opened the same menu with Cut and Copy greyed; right-click below the rows of a
+3-file details list opened it with a file already marked, and the status bar still
+read *1 file selected (6 B)*. A left press outside the menu closes it and keeps the
+marking (Dolphin's behaviour); the next press on empty space lets the marking go.

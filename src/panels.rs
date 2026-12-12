@@ -271,6 +271,40 @@ impl App {
                 self.reqs.push(Request::Resize(pictures));
             }
         }
+        // Added this round, as asked: *Rotate Image (CW)* and *Rotate Image
+        // (CCW)* — the marked pictures turned a quarter turn, each into a new
+        // file beside itself. A turn has nothing to ask about, so the row is
+        // the whole of the asking; it is greyed out with the reason in its
+        // tooltip when no picture is marked.
+        {
+            let pictures: Vec<PathBuf> = self
+                .pane()
+                .selected_paths()
+                .into_iter()
+                .filter(|p| !p.is_dir() && crate::imagerotate::supported(p))
+                .collect();
+            let has = !pictures.is_empty();
+            let mut turn_now = None;
+            for turn in [
+                crate::imagerotate::Turn::Clockwise,
+                crate::imagerotate::Turn::AntiClockwise,
+            ] {
+                ui.add_enabled_ui(has, |ui| {
+                    let resp = crate::menu_row(ui, turn.label(), "");
+                    if !has {
+                        resp.clone()
+                            .on_hover_text("Mark the pictures to turn first.");
+                    }
+                    if resp.clicked() {
+                        turn_now = Some(turn);
+                        ui.close();
+                    }
+                });
+            }
+            if let Some(turn) = turn_now {
+                self.reqs.push(Request::RotateImages(pictures, turn));
+            }
+        }
         // Added this round, as asked: *Join Images (H)* and *Join Images (V)* —
         // the marked pictures put side by side, or one above the other, and
         // saved as one new file beside the first. Each needs two pictures, so

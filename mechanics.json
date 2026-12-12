@@ -1186,9 +1186,21 @@
     {
       "name": "prompt box height",
       "group": "prompt",
-      "value": 150,
+      "value": "150 px capped in the file view's information panel; laid out whole in the picture viewer's details panel",
+      "source": "added feature (this rebuild): app/src/selectable.rs, cap passed by gallery.rs prompt_panel; the viewer's prompt_panel_filled passes None so the panel's own scroll bar reaches the last line"
+    },
+    {
+      "name": "picture details panel width",
+      "group": "prompt",
+      "value": 340,
       "unit": "px",
-      "source": "added feature (this rebuild): app/src/selectable.rs, cap passed by gallery.rs prompt_panel; the original has no prompt reader"
+      "source": "added feature (this rebuild): app/src/gallery.rs INFO_PANEL_W, multiplied by the panel's scale; capped at the canvas width less 20 px"
+    },
+    {
+      "name": "picture details panel scale",
+      "group": "prompt",
+      "value": "0.8 – 2.4 in steps of 1.12, set with Ctrl+wheel over the panel, kept as config.info_scale",
+      "source": "added feature (this rebuild): app/src/gallery.rs INFO_SCALE_MIN/MAX/STEP and clamp_info_scale"
     },
     {
       "name": "negative prompt box height",
@@ -2074,6 +2086,48 @@
       "source": "added: the same MAX_MP imageresize.rs refuses a resize past; a bigger canvas would fail on memory rather than be joined"
     },
     {
+      "name": "rotate, the two directions",
+      "group": "imagerotate",
+      "value": "Rotate Image (CW) and Rotate Image (CCW), one row each, in the right-click menu, Tools and the side panel's Added tools group; a quarter turn either way, worked out with DynamicImage::rotate90 / rotate270",
+      "source": "asked for by the person: 'a clockwise rotate tool and an anti-clockwise tool for images'; a second variant of a tool is a new row beside the first, never a setting inside it"
+    },
+    {
+      "name": "rotated copy name",
+      "group": "imagerotate",
+      "value": "<stem>-rotated-cw.<ext> / <stem>-rotated-ccw.<ext>, beside the source; each steps aside to \"<stem>-rotated-cw (1).<ext>\" rather than overwrite, and the two directions never share a name",
+      "source": "added: imagerotate::output_path, reusing imageresize::step_aside and imageresize::write_picture"
+    },
+    {
+      "name": "rotate formats and quality",
+      "group": "imagerotate",
+      "value": "the same list Resize Image reads and writes (PNG, JPEG, WebP, BMP, TIFF) at the same JPEG quality (90)",
+      "source": "added: imagerotate::supported delegates to imageresize::supported; write_picture gets imageresize::DEFAULT_QUALITY"
+    },
+    {
+      "name": "Exif orientation applied before the turn",
+      "group": "imagerotate",
+      "value": true,
+      "source": "added: imagerotate::rotate_file reads ImageDecoder::orientation and calls apply_orientation first, so a sideways photograph is not turned twice"
+    },
+    {
+      "name": "a press on the view's own empty space",
+      "group": "selection",
+      "value": "lets go of every mark; the cursor and the anchor stay where they were, so the arrow keys carry on from the row that was current. Decided from the pointer's press position against the rects the view actually drew, not from the background widget's Response: inside the scroll area's own viewport (ScrollAreaOutput::inner_rect, bars excluded) and on no row in Pane::row_hits, with a popup or another layer on top counting as 'not the view'",
+      "source": "own fix, reported by the person twice: 'if I click on an empty space it should de-select. It does not do this.' then 'it's not working robustly'. Pane::clear_selection + views::press_is_empty_space, called once from Pane::ui after the views drew; the first cut used bg.clicked() and failed on the 2 px gap between icon cells"
+    },
+    {
+      "name": "the folder's background menu",
+      "group": "selection",
+      "value": "opened by the pointer, not by the background widget's Response: a secondary click that `press_is_empty_space` says landed on empty space opens it at the pointer via egui::Popup::menu(&bg).at_pointer_fixed() with SetOpenCommand::Bool(true); the widget's own secondary_clicked/clicked answers stay as fallback and as the close",
+      "source": "own fix, reported by the person: 'right clicking in an empty space does not always give the context menu'. The same fault as the deselect: rows and the scroll area sit above Id::new((\"dir_background\", pane.id)) and took the press, so the menu came up on some empty spots and not others"
+    },
+    {
+      "name": "one plain click per step on the same item",
+      "group": "selection",
+      "value": "1st click marks it, 2nd opens the name in place with the text selected, 3rd closes the edit keeping what was typed, 4th lets the marking go, 5th starts again. The cycle remembers the item by path, not by row number. A double click is not part of it and opens; Shift/Ctrl clicks extend the mark; the file dialog's rows and the picture wall have no step 2. A row already marked (reached by the keyboard) takes step 2 on its first click",
+      "source": "own feature, asked for by the person: 'this is my expectation for clicking on a file or folder: 1st click select, 2nd click rename (edit), 3rd click close rename edit, 4th click de-select'. views::next_click_stage + Pane::click_cycle, handled once in views::handle_row_interaction; commit_rename/renamed_to keep the typed name"
+    },
+    {
       "name": "drag threshold",
       "group": "drag",
       "value": 8,
@@ -2165,7 +2219,7 @@
     {
       "name": "added tools group, folded",
       "group": "added",
-      "value": "10 rows: Duplicates, Find in Files, Bulk Rename, Quick Look, Disk Space, Compress, Resize Image, Join Images (H), Join Images (V), Convert to MP3; folded on a fresh profile, the heading counts its own rows",
+      "value": "10 rows: Duplicates, Find in Files, Bulk Rename, Compress, Resize Image, Rotate Image (CW), Rotate Image (CCW), Join Images (H), Join Images (V), Convert to MP3; folded on a fresh profile, the heading counts its own rows. Quick Look and Disk Space left the group at the person's request (both still open: Space / the information panel's button, and Tools > Manage Disk Space Usage...)",
       "source": "own design; the original has no such group (the rows are this build's added tools)"
     },
     {

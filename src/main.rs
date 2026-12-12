@@ -51,6 +51,7 @@ mod gallery;
 mod imagemeta;
 mod imagejoin;
 mod imageresize;
+mod imagerotate;
 mod video;
 mod dragout;
 mod panels;
@@ -125,18 +126,6 @@ pub const ADDED_TOOLS: &[AddedTool] = &[
         what: ToolWhat::BulkRename,
     },
     AddedTool {
-        label: "Quick Look",
-        tip: "Preview the selected file (Space)",
-        key: Some("Space"),
-        what: ToolWhat::QuickLook,
-    },
-    AddedTool {
-        label: "Disk Space",
-        tip: "See what is taking the room in this folder (Tools → Manage Disk Space Usage…)",
-        key: None,
-        what: ToolWhat::DiskSpace,
-    },
-    AddedTool {
         label: "Compress",
         tip: "Turn the marked items, or this folder, into one ZIP",
         key: None,
@@ -147,6 +136,18 @@ pub const ADDED_TOOLS: &[AddedTool] = &[
         tip: "Scale the marked pictures to a size in megapixels, keeping their shape",
         key: None,
         what: ToolWhat::ResizeImage,
+    },
+    AddedTool {
+        label: "Rotate Image (CW)",
+        tip: "Turn the marked pictures a quarter turn clockwise, each into a new file here",
+        key: None,
+        what: ToolWhat::RotateCW,
+    },
+    AddedTool {
+        label: "Rotate Image (CCW)",
+        tip: "Turn the marked pictures a quarter turn anti-clockwise, each into a new file here",
+        key: None,
+        what: ToolWhat::RotateCCW,
     },
     AddedTool {
         label: "Join Images (H)",
@@ -183,10 +184,10 @@ pub enum ToolWhat {
     Duplicates,
     FindInFiles,
     BulkRename,
-    QuickLook,
-    DiskSpace,
     Compress,
     ResizeImage,
+    RotateCW,
+    RotateCCW,
     JoinImagesH,
     JoinImagesV,
     ConvertToMp3,
@@ -3377,15 +3378,6 @@ inside={} focused={}",
                     });
                 }
             }
-            Some(ToolWhat::QuickLook) => {
-                if let Some(entry) = self.pane().primary_selection().cloned() {
-                    self.reqs.push(Request::QuickLook(entry.path));
-                }
-            }
-            Some(ToolWhat::DiskSpace) => {
-                let dir = self.pane().current_dir();
-                self.reqs.push(Request::SpaceUsage(dir));
-            }
             Some(ToolWhat::Compress) => {
                 let paths = self.pane().selected_paths();
                 let dir = self.pane().current_dir();
@@ -3417,6 +3409,12 @@ inside={} focused={}",
                     self.reqs.push(Request::Resize(pictures));
                 }
             }
+            Some(ToolWhat::RotateCW) => {
+                self.rotate_images(imagerotate::Turn::Clockwise);
+            }
+            Some(ToolWhat::RotateCCW) => {
+                self.rotate_images(imagerotate::Turn::AntiClockwise);
+            }
             Some(ToolWhat::JoinImagesH) => {
                 self.join_images(imagejoin::Direction::Horizontal);
             }
@@ -3424,6 +3422,23 @@ inside={} focused={}",
                 self.join_images(imagejoin::Direction::Vertical);
             }
             None => {}
+        }
+    }
+
+    /// The *Rotate Image (CW)* / *Rotate Image (CCW)* rows, from the side
+    /// panel, the app menu and the folder's menu alike: every marked picture,
+    /// turned a quarter turn in the direction the row names.
+    fn rotate_images(&mut self, turn: imagerotate::Turn) {
+        let pictures: Vec<PathBuf> = self
+            .pane()
+            .selected_paths()
+            .into_iter()
+            .filter(|p| !p.is_dir() && imagerotate::supported(p))
+            .collect();
+        if pictures.is_empty() {
+            self.toast("Mark the pictures to turn first.");
+        } else {
+            self.reqs.push(Request::RotateImages(pictures, turn));
         }
     }
 
@@ -4528,6 +4543,34 @@ inside={} focused={}",
                         self.toast("Mark the pictures to resize first.");
                     } else {
                         self.resize = Some(imageresize::Resize::new(paths));
+                    }
+                }
+                Request::RotateImages(paths, turn) => {
+                    // Real paths, so each copy lands beside its own source even
+                    // when the window was started with a short address.
+                    let paths: Vec<PathBuf> = paths
+                        .into_iter()
+                        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+                        .collect();
+                    if paths.is_empty() {
+                        self.toast("Mark the pictures to turn first.");
+                    } else {
+                        // A turn has nothing to ask about and writes one file
+                        // per picture, so it finishes here rather than opening a
+                        // window: press the row, the copies appear.
+                        let outcome = imagerotate::rotate_all(&paths, turn);
+                        let first = outcome
+                            .written
+                            .first()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().to_string());
+                        if let Some(name) = first {
+                            self.pane_mut().reload();
+                            self.pane_mut().pending_select = Some(name);
+                            self.pane_mut().apply_pending_select();
+                        }
+                        let message = outcome.message(turn);
+                        self.toast(&message);
                     }
                 }
                 Request::JoinImages(paths, dir) => {

@@ -108,23 +108,53 @@ pub fn select_all(ctx: &egui::Context, id: Id, text_len: usize) {
 /// length, in a box at most `max_height` pixels tall. `id` keys the selection
 /// so two blocks (a prompt and its negative prompt) keep their own.
 pub fn text_block(ui: &mut egui::Ui, id: Id, text: &str, max_height: f32) -> TextBlock {
-    const PAD: f32 = 6.0;
+    text_block_scaled(ui, id, text, Some(max_height), 11.5)
+}
+
+/// The same block at a chosen size: `max_height: Some(h)` caps the box at `h`
+/// and scrolls it itself, `None` lays the whole text out at its own height so
+/// an enclosing scroll area reaches every line.
+///
+/// The picture viewer's details panel is the reason: the panel scrolls as a
+/// whole, so a prompt cut off at 150 px inside it was a second scroll area in
+/// a 300 px column and the end of a long prompt could not be reached at all.
+/// Laid out in full, the panel's own scroll bar reaches every line.
+pub fn text_block_full(ui: &mut egui::Ui, id: Id, text: &str, font_px: f32) -> TextBlock {
+    text_block_scaled(ui, id, text, None, font_px)
+}
+
+pub fn text_block_scaled(
+    ui: &mut egui::Ui,
+    id: Id,
+    text: &str,
+    max_height: Option<f32>,
+    font_px: f32,
+) -> TextBlock {
+    let pad = if font_px > 15.0 { font_px * 0.45 } else { 6.0 };
     const GUTTER: f32 = 12.0; // room for the scroll bar
 
-    let font = FontId::proportional(11.5);
-    let wrap_width = (ui.available_width() - 2.0 * PAD - GUTTER).max(40.0);
+    let font = FontId::proportional(font_px);
+    let wrap_width = (ui.available_width() - 2.0 * pad - GUTTER).max(40.0);
     let galley: Arc<egui::Galley> = ui
         .painter()
         .layout(text.to_owned(), font, theme::text(), wrap_width);
-    let content_h = galley.size().y + 2.0 * PAD;
+    let content_h = galley.size().y + 2.0 * pad;
     // Cut the box on a line boundary rather than through the middle of a row:
     // a half-drawn line at the bottom looks like a bug and hides the fact that
     // there is more text below.
     let line_h = galley.rows.first().map_or(14.0, |r| r.height()).max(1.0);
-    let rows_fit = ((max_height - 2.0 * PAD) / line_h).floor().max(1.0);
-    let snapped = rows_fit * line_h + 2.0 * PAD;
-    let height = content_h.min(snapped.max(24.0));
-    let scrolls = content_h > height + 0.5;
+    // A capped block shows as many whole rows as fit and scrolls itself; an
+    // uncapped one (the details panel's, which sits in a scroll area of its
+    // own) is exactly its text, so nothing is ever out of reach.
+    let (height, scrolls) = match max_height {
+        Some(cap) => {
+            let rows_fit = ((cap - 2.0 * pad) / line_h).floor().max(1.0);
+            let snapped = rows_fit * line_h + 2.0 * pad;
+            let height = content_h.min(snapped.max(24.0));
+            (height, content_h > height + 0.5)
+        }
+        None => (content_h, false),
+    };
 
     // The selection lives in egui's per-frame store, keyed by the block's id.
     let mut state: SelState = ui.data(|d| d.get_temp(id).unwrap_or_default());
@@ -136,7 +166,7 @@ pub fn text_block(ui: &mut egui::Ui, id: Id, text: &str, max_height: f32) -> Tex
         resp = resp.on_hover_cursor(egui::CursorIcon::Text);
         block.rect = rect;
         block.view = rect.intersect(ui.clip_rect());
-        let origin = rect.min + Vec2::splat(PAD);
+        let origin = rect.min + Vec2::splat(pad);
 
         let (pointer, pressed, down, released, shift) = ui.input(|i| {
             (
@@ -260,7 +290,7 @@ pub fn text_block(ui: &mut egui::Ui, id: Id, text: &str, max_height: f32) -> Tex
         let view = block.view;
         let clip = Rect::from_min_max(
             view.min,
-            Pos2::new(view.right(), (view.bottom() - PAD).max(view.top() + 1.0)),
+            Pos2::new(view.right(), (view.bottom() - pad).max(view.top() + 1.0)),
         );
         let painter = ui.painter().with_clip_rect(clip);
         painter.rect_filled(rect, 3.0, theme::c(33, 37, 40));

@@ -183,6 +183,13 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
   menu offers Select all and Copy selection. The whole block folds away behind
   its own title row — one click, or **P** in the viewer — leaving a single line
   instead of the full recipe, and it remembers which way you left it. The
+  viewer's details panel lays the recipe out in three parts — the settings as a
+  two-column card (labels and values, a hairline between rows, a long model name
+  wrapping rather than being cut), then the prompt, then the negative prompt —
+  inside one scroll bar, so the end of a long prompt is reached by scrolling the
+  panel rather than by hunting a second scroll box. **Ctrl and the wheel** over
+  the panel scales its words from 80 % to 240 % and widens the panel with them;
+  the size is kept between runs. The
   details panel itself starts **closed**: the picture comes up clean, and the
   info button in the bar, **I**, or **P** opens it when you want it. The
   slideshow fills the screen,
@@ -212,9 +219,12 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
     can see what is inside without opening it, and it remembers being opened.
   - **Find Duplicates** — groups identical files by content hash.
   - **Bulk Rename** — renames many files at once from a pattern.
-  - **Quick Look** — a fast preview window for a single file (Space).
+  - **Quick Look** — a fast preview window for a single file: press **Space** on
+    it, or use the *Quick Look* button in the information panel. It is not a row
+    in the group.
   - **Open Terminal Here** — a shell in the folder you are looking at.
-  - **Manage Disk Space Usage** — adds up everything below the folder and lists
+  - **Manage Disk Space Usage** (*Tools → Manage Disk Space Usage…*, not a row in
+    the group) — adds up everything below the folder and lists
     what takes the room, largest first, with a *Free Up Disk Space* shortlist of
     the biggest files and a **Show** button for each. The original hands this
     question to Filelight and offers to install it; this window answers it
@@ -240,6 +250,17 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
     WebP, BMP and TIFF are written; JPEG gets a quality slider. It works from the
     right-click menu, from *Tools → Resize Image…*, and from the side panel's
     *Added tools* group.
+  - **Rotate Image (CW)** and **Rotate Image (CCW)** — mark one picture, or a
+    whole selection, and pick either row (right click, *Tools →*, or the side
+    panel's *Added tools* group) to turn them a **quarter turn**, clockwise or
+    anti-clockwise. Each copy is written beside its own source as
+    `name-rotated-cw.jpg` / `name-rotated-ccw.jpg` (stepping aside to
+    `name-rotated-cw (1).jpg` rather than overwriting anything), in the picture's
+    own format — PNG, JPEG, WebP, BMP or TIFF. The two directions name their
+    copies differently, so turning one picture both ways leaves both copies side
+    by side. A sideways phone photograph is turned upright first, so the copy is
+    what you saw plus one quarter turn. There is no window to fill in: the row
+    does the work and the copies appear in the folder, the first one selected.
   - **Convert to MP3…** — right-click a set of **m4a** files (m4b, aac, wav,
     FLAC, Ogg, Opus and WMA too) and each one is written out as an MP3 beside
     itself, at 128, 192, 256 or 320 kbps. The tags are copied over, a cover
@@ -372,9 +393,11 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
   name, the version, the tag the build was cut from and the licence. Escape or
   *Close* dismisses it.
 - Copy, cut, paste, rename, move to trash, delete, new folder, and file
-  properties, all with the shortcuts you already know from Dolphin. Clicking a
-  file that is already marked asks to rename it — the name opens in place with
-  its text selected — while a double click still opens it.
+  properties, all with the shortcuts you already know from Dolphin. One plain
+  click per step on the same item: the first marks it, the second opens its name
+  in place with the text selected, the third closes the edit and keeps what was
+  typed, the fourth lets the marking go — and the fifth starts again. A double
+  click still opens the file or folder.
 - **Create New, on the folder itself**: right-click the empty space in the view
   — or anywhere in a folder that has nothing in it yet — and the menu offers
   *Create New → Folder* and *Create New → Text File*. Neither asks anything: the
@@ -537,6 +560,7 @@ marked as estimated, and the reason is written next to it.
 | `src/panels.rs` | sidebar, information panel, menus, Quick Look, Bulk Rename, duplicates |
 | `src/imageresize.rs` | the Resize Image window's engine: megapixels in, same shape out |
 | `src/imagejoin.rs` | the Join Images engine: marked pictures side by side or stacked, one new file |
+| `src/imagerotate.rs` | the Rotate Image engine: marked pictures a quarter turn either way, one new file each |
 | `src/dragout.rs` | the drag out of the window: XDND spoken to the X server directly |
 | `src/search.rs` | searching a folder and filtering the results |
 | `src/fsutil.rs` | file operations, sizes, dates, thumbnails, trash |

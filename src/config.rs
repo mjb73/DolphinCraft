@@ -508,6 +508,12 @@ pub struct Config {
     /// they left it.
     #[serde(default = "yes")]
     pub prompt_open: bool,
+    /// Added feature: how large the picture details panel's words are, set
+    /// with Ctrl and the wheel while the pointer is over the panel and kept
+    /// between runs. A settings file written before the panel could scale has
+    /// no value here and opens at 100 %.
+    #[serde(default = "picture_details_scale")]
+    pub info_scale: f32,
     /// The original's Confirmations page keeps three separate switches, one per
     /// destructive action (`ConfirmTrash`, `ConfirmDelete`, `ConfirmEmptyTrash`;
     /// the page is labelled "Ask for confirmation in Dolphin when:"). The
@@ -566,6 +572,10 @@ fn size_limit() -> u32 {
 
 fn slide_secs() -> f32 {
     crate::gallery::SLIDE_DEFAULT
+}
+
+fn picture_details_scale() -> f32 {
+    crate::gallery::INFO_SCALE_DEFAULT
 }
 
 fn gallery_thumb() -> f32 {
@@ -664,6 +674,7 @@ impl Default for Config {
             show_zoom_slider: true,
             size_limit: crate::search::SIZE_LIMIT_DEFAULT,
             prompt_open: true,
+            info_scale: crate::gallery::INFO_SCALE_DEFAULT,
             // The person's rule wins over the original's factory setting for the
             // Trash move: a marked picture and a press of Delete is the whole
             // action, no question in between. The original's default for that

@@ -13,6 +13,7 @@ use crate::findtext;
 use crate::audioconvert;
 use crate::imagejoin;
 use crate::imageresize;
+use crate::imagerotate;
 use crate::search::{self, DupScan, SearchFilters, SearchSession};
 
 struct Report {
@@ -700,28 +701,58 @@ pub fn run() -> i32 {
         })(),
     );
 
-    // ---- clicking a marked item again asks to rename it -----------------
+    // ---- the repeat-click cycle on one item ------------------------------
     r.check(
-        "a second click on the marked item is a rename, not a double click and not a fresh mark",
+        "plain clicks on one item walk mark, rename, close, let go",
         (|| {
-            use crate::views::click_asks_for_rename;
-            let cases = [
-                // marked, plain, double, pictures, expected
-                (true, true, false, false, true),
-                (false, true, false, false, false), // the press that marks
-                (true, false, false, false, false), // Shift/Ctrl extends the mark
-                (true, true, true, false, false),   // a double click opens instead
-                (true, true, false, true, false),   // the wall has no name field
-            ];
-            for (marked, plain, double, pictures, want) in cases {
-                if click_asks_for_rename(marked, plain, double, pictures) != want {
-                    return Err(format!(
-                        "marked {marked}, plain {plain}, double {double}, pictures {pictures} answered {}",
-                        click_asks_for_rename(marked, plain, double, pictures)
-                    ));
+            use crate::views::{next_click_stage, CLICK_CLOSE_RENAME, CLICK_LET_GO, CLICK_MARK, CLICK_RENAME};
+            use std::path::Path;
+            let file = Path::new("/somewhere/alpha.txt");
+            let other = Path::new("/somewhere/beta.txt");
+            let mut previous: Option<(&Path, u8)> = None;
+            let mut seen = Vec::new();
+            for _ in 0..4 {
+                let stage = next_click_stage(previous, file, false);
+                seen.push(stage);
+                previous = Some((file, stage));
+            }
+            if seen != vec![CLICK_MARK, CLICK_RENAME, CLICK_CLOSE_RENAME, CLICK_LET_GO] {
+                return Err(format!("four clicks answered {seen:?}"));
+            }
+            // The fifth click starts again from the mark, because the fourth let
+            // the marking go and the pane forgets the cycle with it.
+            if next_click_stage(None, file, false) != CLICK_MARK {
+                return Err("a fresh cycle did not start at the mark".into());
+            }
+            // A click on another item starts its own cycle at the mark, and an
+            // item already marked (reached by the keyboard) asks for its field on
+            // the first click.
+            if next_click_stage(Some((file, 2)), other, false) != CLICK_MARK {
+                return Err("another item's half-walked cycle was picked up".into());
+            }
+            if next_click_stage(None, file, true) != CLICK_RENAME {
+                return Err("a click on the marked item did not ask for the name".into());
+            }
+            Ok("mark, rename, close, let go; then round again".into())
+        })(),
+    );
+    r.check(
+        "closing the name field keeps a changed name and asks for nothing else",
+        (|| {
+            use crate::views::renamed_to;
+            if renamed_to("  beta2.txt  ", "beta.txt").as_deref() != Some("beta2.txt") {
+                return Err("a changed name was not taken, trimmed".into());
+            }
+            for (typed, current, why) in [
+                ("beta.txt", "beta.txt", "the old name"),
+                ("   ", "beta.txt", "an empty field"),
+                ("  beta.txt ", "beta.txt", "the old name with space around it"),
+            ] {
+                if renamed_to(typed, current).is_some() {
+                    return Err(format!("{why} asked for a rename"));
                 }
             }
-            Ok("5 clicks answered".into())
+            Ok("a changed name is taken; the same or an empty one is not".into())
         })(),
     );
 
@@ -3323,6 +3354,73 @@ pub fn run() -> i32 {
         })(),
     );
     r.check(
+        "a press on the view's empty space lets go of the marking, and the cursor stays",
+        (|| {
+            use crate::state::Pane;
+            let root = base.join("deselect");
+            write(&root.join("one.txt"), b"1\n")?;
+            write(&root.join("two.txt"), b"2\n")?;
+            let mut pane = Pane::new(7, root.clone());
+            if pane.display_entries().len() < 2 {
+                return Err("the fixture folder did not list its files".into());
+            }
+            pane.select_single(0);
+            pane.select_range(1);
+            if pane.sel.len() != 2 {
+                return Err(format!("two rows were asked for, {} marked", pane.sel.len()));
+            }
+            let cursor = pane.cursor;
+            if !pane.clear_selection() {
+                return Err("a marked view claimed there was nothing to let go of".into());
+            }
+            if !pane.sel.is_empty() {
+                return Err(format!("{} marks survived the press", pane.sel.len()));
+            }
+            if pane.cursor != cursor {
+                return Err(format!(
+                    "the cursor moved from {cursor} to {} — the arrow keys would start elsewhere",
+                    pane.cursor
+                ));
+            }
+            if pane.clear_selection() {
+                return Err("a second press claimed to let something go".into());
+            }
+            Ok("two rows marked, both let go, the cursor kept".to_string())
+        })(),
+    );
+    r.check(
+        "a press on empty space is told apart from a press on a row",
+        (|| {
+            use egui::{Pos2, Rect};
+            let area = Rect::from_min_size(Pos2::new(100.0, 200.0), egui::vec2(400.0, 300.0));
+            let rows = vec![
+                (0usize, Rect::from_min_size(Pos2::new(100.0, 280.0), egui::vec2(300.0, 80.0))),
+                (1usize, Rect::from_min_size(Pos2::new(100.0, 360.0), egui::vec2(300.0, 80.0))),
+            ];
+            // Above the items, below them, and beside them: empty space.
+            for (pos, why) in [
+                (Pos2::new(300.0, 470.0), "below the last row"),
+                (Pos2::new(300.0, 240.0), "above the first row"),
+                (Pos2::new(450.0, 300.0), "right of the rows"),
+            ] {
+                if !crate::views::press_is_empty_space(pos, area, &rows) {
+                    return Err(format!("{why} was not taken for empty space"));
+                }
+            }
+            // On a row, on an edge, and outside the viewport: not empty space.
+            for (pos, why) in [
+                (Pos2::new(300.0, 320.0), "the middle of a row"),
+                (Pos2::new(100.0, 360.0), "a row's own corner"),
+                (Pos2::new(60.0, 300.0), "outside the viewport"),
+            ] {
+                if crate::views::press_is_empty_space(pos, area, &rows) {
+                    return Err(format!("{why} was taken for empty space"));
+                }
+            }
+            Ok("between, below and beside = empty; on a row or outside = not".to_string())
+        })(),
+    );
+    r.check(
         "the wall's Sub-folders switch draws the pictures in the folders below",
         (|| {
             use crate::state::Pane;
@@ -4424,6 +4522,136 @@ pub fn run() -> i32 {
                 return Err(format!("the selection is {a}..{b}, expected 0..{want}"));
             }
             Ok(format!("{want} characters selected"))
+        })(),
+    );
+
+    // The details panel used to cut the prompt off at 150 px inside a 312 px
+    // column, so the end of a long prompt could not be reached at all — a
+    // second scroll box inside the panel's own scroll area. Laid out whole, the
+    // block's height is the prompt's height, and Ctrl+wheel makes it bigger.
+    r.check(
+        "the details panel lays the whole prompt out, and scales with Ctrl and the wheel",
+        (|| {
+            use crate::imagemeta;
+            use eframe::egui;
+            let dir = base.join("metadata/details-scale");
+            let png = dir.join("long.png");
+            let mut prompt = String::new();
+            for i in 0..24 {
+                prompt.push_str(&format!(
+                    "line {i}: a brass diving helmet on a wet dock, morning haze, salt on the glass\n"
+                ));
+            }
+            write(&png, &png_with_prompt(&prompt))?;
+            let meta = imagemeta::read(&png).ok_or("no metadata was found")?;
+
+            // One frame at one scale, in a column as wide as the panel at 1.0.
+            let draw = |scale: f32| -> Result<(egui::Rect, egui::Rect), String> {
+                let ctx = egui::Context::default();
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 640.0));
+                let mut block = None;
+                let mut open = true;
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(0.0),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let shown = crate::gallery::prompt_panel_filled(
+                                ui,
+                                Some(&meta),
+                                Some(&png),
+                                &mut open,
+                                scale,
+                            );
+                            block = shown.field;
+                        });
+                    },
+                );
+                let block = block.ok_or("the prompt block was never drawn")?;
+                Ok((block, screen))
+            };
+
+            let (small, _) = draw(1.0)?;
+            let (big, _) = draw(1.6)?;
+            // 24 lines in a 320 px column wrap to about fifty rows, some 700 px
+            // of type: a box capped at 150 px could not have reported this.
+            if small.height() < 400.0 {
+                return Err(format!(
+                    "the whole prompt was not laid out: the block is {:.0} px tall",
+                    small.height()
+                ));
+            }
+            if big.height() <= small.height() * 1.15 {
+                return Err(format!(
+                    "the block did not grow with the scale: {:.0} px then {:.0} px",
+                    small.height(),
+                    big.height()
+                ));
+            }
+            // The block is as wide as the column it is given: the panel is what
+            // widens with the scale (the check below), and the text follows it
+            // rather than keeping a literal width.
+            if small.width() < 300.0 {
+                return Err(format!(
+                    "the block did not take the column's width: {:.0} px",
+                    small.width()
+                ));
+            }
+            Ok(format!(
+                "24 lines laid out at {:.0} px, {:.0} px at 160 % in a {:.0} px column",
+                small.height(),
+                big.height(),
+                big.width()
+            ))
+        })(),
+    );
+
+    // Ctrl and the wheel set the panel's scale, and the panel — not the picture
+    // zoom — is what it acts on while the pointer is over it. The rect is the
+    // single place both the drawing and the wheel agree about.
+    r.check(
+        "the details panel widens with its scale and stays inside the canvas",
+        (|| {
+            use crate::gallery::{
+                clamp_info_scale, info_panel_rect, INFO_PANEL_W, INFO_SCALE_MAX, INFO_SCALE_MIN,
+            };
+            use eframe::egui::Rect;
+            let canvas =
+                Rect::from_min_size(egui::pos2(0.0, 46.0), egui::vec2(1200.0, 800.0));
+            let one = info_panel_rect(canvas, 1.0);
+            let big = info_panel_rect(canvas, 1.8);
+            if (one.width() - INFO_PANEL_W).abs() > 0.5 {
+                return Err(format!("the panel at 100 % is {:.0} px wide", one.width()));
+            }
+            if big.width() <= one.width() * 1.5 {
+                return Err("the panel did not widen with its scale".into());
+            }
+            if !canvas.contains_rect(big) || !canvas.contains_rect(one) {
+                return Err("the panel left the canvas".into());
+            }
+            // A narrow window gets a panel that fits rather than one drawn off
+            // the left edge.
+            let narrow = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 600.0));
+            let fitted = info_panel_rect(narrow, INFO_SCALE_MAX);
+            if fitted.left() < narrow.left() || fitted.right() > narrow.right() {
+                return Err("the panel at its largest scale left a narrow window".into());
+            }
+            // A settings file with no value, or a nonsense one, lands on 100 %.
+            if clamp_info_scale(0.0) != 1.0 || clamp_info_scale(f32::NAN) != 1.0 {
+                return Err("an unset scale did not fall back to 100 %".into());
+            }
+            if clamp_info_scale(9.0) != INFO_SCALE_MAX || clamp_info_scale(0.1) != INFO_SCALE_MIN {
+                return Err("the scale was not held to its range".into());
+            }
+            Ok(format!(
+                "{:.0} px at 100 %, {:.0} px at 180 %, {:.0} px in a 320 px window",
+                one.width(),
+                big.width(),
+                fitted.width()
+            ))
         })(),
     );
 
@@ -7451,6 +7679,97 @@ me@host:/data /home/me/data fuse.sshfs rw 0 0
                 return Err("the refused join still wrote a file".into());
             }
             Ok("Mark at least two pictures to join them. · notes.txt is not a picture".to_string())
+        })(),
+    );
+    // ---- the Rotate Image rows: one quarter turn, either way ----------------
+    let turn_root = base.join("rotate");
+    let spin = turn_root.join("spin.png");
+    make_picture(&spin, 40, 80);
+    r.check(
+        "a clockwise turn swaps the sides and runs the top edge down the right",
+        (|| {
+            let want = turn_root.join("spin-rotated-cw.png");
+            let named = imagerotate::output_path(&spin, imagerotate::Turn::Clockwise);
+            if named != want {
+                return Err(format!("the copy was to be {}", named.display()));
+            }
+            let out = imagerotate::rotate_all(&[spin.clone()], imagerotate::Turn::Clockwise);
+            if out.written != vec![want.clone()] || !out.failures.is_empty() {
+                return Err(format!("{:?} / {:?}", out.written, out.failures));
+            }
+            let made = image::open(&want).map_err(|e| format!("the turned picture does not open: {e}"))?;
+            if (made.width(), made.height()) != (80, 40) {
+                return Err(format!(
+                    "a 40×80 picture turned into {}×{}, not 80×40",
+                    made.width(),
+                    made.height()
+                ));
+            }
+            let src = image::open(&spin).map_err(|e| e.to_string())?.to_rgba8();
+            let got = made.to_rgba8();
+            // Clockwise: the destination's (x, y) is the source's (y, h − 1 − x),
+            // so the source's top-left corner lands in the top-right.
+            for (x, y) in [(0u32, 0u32), (79, 0), (0, 39), (79, 39), (17, 23), (40, 7)] {
+                let want_px = src.get_pixel(y, 79 - x);
+                if got.get_pixel(x, y) != want_px {
+                    return Err(format!("the pixel at {x},{y} did not come from the turn"));
+                }
+            }
+            if out.message(imagerotate::Turn::Clockwise) != "Picture turned a quarter turn clockwise." {
+                return Err(format!("the toast reads {:?}", out.message(imagerotate::Turn::Clockwise)));
+            }
+            Ok("40×80 → 80×40, spin-rotated-cw.png".to_string())
+        })(),
+    );
+    r.check(
+        "the anti-clockwise turn is the other way, and the two copies never collide",
+        (|| {
+            let out = imagerotate::rotate_all(&[spin.clone()], imagerotate::Turn::AntiClockwise);
+            let want = turn_root.join("spin-rotated-ccw.png");
+            if out.written != vec![want.clone()] {
+                return Err(format!("the anti-clockwise copy was to be {}", want.display()));
+            }
+            let cw = image::open(turn_root.join("spin-rotated-cw.png"))
+                .map_err(|e| e.to_string())?
+                .to_rgba8();
+            let ccw = image::open(&want).map_err(|e| format!("the turned picture does not open: {e}"))?.to_rgba8();
+            let src = image::open(&spin).map_err(|e| e.to_string())?.to_rgba8();
+            // Anti-clockwise: the destination's (x, y) is the source's (w − 1 − y, x).
+            for (x, y) in [(0u32, 0u32), (79, 0), (0, 39), (79, 39), (3, 12), (60, 30)] {
+                let want_px = src.get_pixel(39 - y, x);
+                if ccw.get_pixel(x, y) != want_px {
+                    return Err(format!("the pixel at {x},{y} did not come from the other turn"));
+                }
+            }
+            // The two directions are reverses of each other: turning the
+            // clockwise copy half a turn is the anti-clockwise copy, pixel for
+            // pixel.
+            for (x, y) in [(0u32, 0u32), (79, 39), (17, 23)] {
+                if cw.get_pixel(79 - x, 39 - y) != ccw.get_pixel(x, y) {
+                    return Err(format!("the two turns are not reverses at {x},{y}"));
+                }
+            }
+            Ok("spin-rotated-ccw.png beside spin-rotated-cw.png".to_string())
+        })(),
+    );
+    r.check(
+        "a file that is not a picture is refused by name, and nothing is written",
+        (|| {
+            let text = turn_root.join("notes.txt");
+            fs::write(&text, b"not a picture").map_err(|e| e.to_string())?;
+            let before = fs::read_dir(&turn_root).map_err(|e| e.to_string())?.count();
+            let out = imagerotate::rotate_all(&[text.clone()], imagerotate::Turn::Clockwise);
+            if !out.written.is_empty() {
+                return Err("a text file was turned".into());
+            }
+            if !out.message(imagerotate::Turn::Clockwise).contains("notes.txt") {
+                return Err(format!("the refusal does not name the file: {:?}", out.message(imagerotate::Turn::Clockwise)));
+            }
+            let after = fs::read_dir(&turn_root).map_err(|e| e.to_string())?.count();
+            if after != before {
+                return Err("the refused turn still wrote a file".into());
+            }
+            Ok("notes.txt refused, nothing written".to_string())
         })(),
     );
     // ---- the MP3 row: m4a in, playable mp3 beside it -------------------------

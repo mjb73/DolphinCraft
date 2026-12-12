@@ -456,6 +456,10 @@ pub enum Request {
     /// one new picture beside the first, in the order the rows are shown, either
     /// side by side (H) or one above the other (V).
     JoinImages(Vec<PathBuf>, crate::imagejoin::Direction),
+    /// Added feature, asked for: *Rotate Image (CW)* / *Rotate Image (CCW)* —
+    /// turn each of these pictures a quarter turn and write a copy beside it,
+    /// the direction being the second half of the request.
+    RotateImages(Vec<PathBuf>, crate::imagerotate::Turn),
     /// Added feature, asked for: *Convert to MP3…* — encode these audio files
     /// as MP3 beside themselves, at the bitrate the window asks for.
     ConvertToMp3(Vec<PathBuf>),
@@ -595,6 +599,12 @@ pub struct Pane {
     /// paste replaces the current path instead of being appended to it.
     pub location_select: bool,
     pub rename: Option<RenameState>,
+    /// The repeat-click cycle on one item: which item (by path, so a new listing
+    /// cannot inherit a half-walked cycle), and which of the four steps its plain
+    /// clicks have reached (`views::next_click_stage`). Reset whenever the click
+    /// lands somewhere else, on a double click, or after the fourth click has let
+    /// the marking go.
+    pub click_cycle: Option<(std::path::PathBuf, u8)>,
     pub search: Option<SearchSession>,
     /// The widest file name in the listing, in the compact cell's own font, and
     /// the cell width it bought. The compact view is a list of names, so its
@@ -653,6 +663,13 @@ pub struct Pane {
     /// rect), rebuilt by every view. The drop names the folder under the
     /// pointer from this, because a row cannot see the other rows' rects.
     pub row_hits: Vec<(usize, egui::Rect)>,
+    /// Where the last frame's view put its scrolling content — the scroll
+    /// area's own viewport, scroll bars excluded, so the picture options bar,
+    /// the details header and the gallery bar are outside it. A primary press
+    /// inside this and outside every row is a press on empty space, which lets
+    /// go of the marking (`views::press_is_empty_space`). `None` until a view
+    /// has drawn, and for a folder with nothing in it.
+    pub view_area: Option<egui::Rect>,
 }
 
 impl Pane {
@@ -695,6 +712,7 @@ impl Pane {
             pending_select: None,
             location_select: false,
             rename: None,
+            click_cycle: None,
             search: None,
             search_name_px: 0.0,
             search_path_px: 0.0,
@@ -715,6 +733,7 @@ impl Pane {
             wheel_acc: 0.0,
             drag: None,
             row_hits: Vec::new(),
+            view_area: None,
         };
         pane.load(path);
         pane
@@ -1109,6 +1128,23 @@ impl Pane {
         }
         self.anchor = idx;
         self.cursor = idx;
+    }
+
+    /// A press on the view's own empty space marks nothing any more: the
+    /// original deselects on a click that lands between the items, and without
+    /// this a marked file stayed marked with no way to let go of it except
+    /// marking another. Answers whether anything was let go, so the caller can
+    /// repaint only when something changed.
+    ///
+    /// The cursor and the anchor stay where they are — a click on empty space
+    /// ends the marking, not the place the keyboard was walking from, so the
+    /// arrow keys carry on from the row that was current.
+    pub fn clear_selection(&mut self) -> bool {
+        if self.sel.is_empty() {
+            return false;
+        }
+        self.sel.clear();
+        true
     }
 
     /// The indices the person can see and pick right now. In the list and grid

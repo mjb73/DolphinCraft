@@ -190,19 +190,48 @@ fn draw_preview(painter: &egui::Painter, tex: &egui::TextureHandle, rect: Rect) 
     Some(target)
 }
 
-/// Whether a click on a row is the *second* click on that row — the request to
-/// rename it, as Explorer and Finder answer it. `marked` is the mark as it stood
-/// before the press (so the press that marks the item is never this one), `plain`
-/// is a press without Shift/Ctrl, `double` says the press is the second of a
-/// double click (which opens instead), and `pictures` is the picture wall, which
-/// draws no name field to open.
-pub(crate) fn click_asks_for_rename(
+/// The four steps of one plain click in the repeat-click cycle (`next_click_stage`).
+pub(crate) const CLICK_MARK: u8 = 1;
+pub(crate) const CLICK_RENAME: u8 = 2;
+pub(crate) const CLICK_CLOSE_RENAME: u8 = 3;
+pub(crate) const CLICK_LET_GO: u8 = 4;
+
+/// The repeat-click cycle on one item, as the person asked for it: *"1st click
+/// select, 2nd click rename (edit), 3rd click close rename edit, 4th click
+/// de-select"*.
+///
+/// `previous` is the cycle as it stood before this click — which item, and how
+/// many plain clicks it has already taken — and `marked` says whether the item
+/// was the one thing marked before the press, which is how an item reached by
+/// the keyboard or by Shift+arrows takes the *second* step on its first click (the
+/// click that lands on the name the person already has marked is a click on the
+/// name, so it asks for the field, as it did before).
+pub(crate) fn next_click_stage(
+    previous: Option<(&std::path::Path, u8)>,
+    path: &std::path::Path,
     marked: bool,
-    plain: bool,
-    double: bool,
-    pictures: bool,
-) -> bool {
-    marked && plain && !double && !pictures
+) -> u8 {
+    match previous {
+        // The item names itself, not its row number: a folder change or a new
+        // search renumbers every row, and the fourth click of one file must never
+        // be the second click of another.
+        Some((same, stage)) if same == path => (stage + 1).min(CLICK_LET_GO),
+        _ if marked => CLICK_RENAME,
+        _ => CLICK_MARK,
+    }
+}
+
+/// What closing the name field should ask for: the new name, trimmed, when it was
+/// actually changed; nothing when the field is empty or still holds the old name.
+/// Shared by the third click of the cycle (which closes the edit), the fourth (which
+/// closes it and lets the marking go) and the Enter key.
+pub(crate) fn renamed_to(typed: &str, current: &str) -> Option<String> {
+    let text = typed.trim();
+    if text.is_empty() || text == current {
+        None
+    } else {
+        Some(text.to_string())
+    }
 }
 
 /// The menu the folder's own empty space offers: *Create New*, as the original
@@ -435,6 +464,18 @@ fn draw_carry_tile(ctx: &egui::Context, pos: Pos2, drag: &crate::state::DragPick
     }
 }
 
+/// Whether a press at `pos` landed on the view's own empty space: inside the
+/// scrolling viewport the view drew, and on none of the rows it drew in it.
+///
+/// One rule for all four views, and it reads the same rects the drop hit test
+/// uses (`Pane::row_hits`), so a press the view treats as "on an item" for a
+/// drag is never a press that lets the marking go. A row's rect is grown by a
+/// pixel before the test, because two cells in a grid touch nothing and a press
+/// on a cell's own edge is a press on the cell.
+pub(crate) fn press_is_empty_space(pos: Pos2, area: Rect, rows: &[(usize, Rect)]) -> bool {
+    area.contains(pos) && !rows.iter().any(|(_, r)| r.expand(1.0).contains(pos))
+}
+
 impl Pane {
     pub fn ui(&mut self, ui: &mut egui::Ui, vctx: &mut ViewCtx) {
         let rect = ui.available_rect_before_wrap();
@@ -466,53 +507,23 @@ impl Pane {
 
         // The active directory itself: a right-click on the space between the
         // items — or on an empty folder, where there are no items at all —
-        // offers the original's *Create New* menu. The press lands here only
-        // when no row is under it: a row registers its own menu later, and egui
-        // gives a click to the topmost widget that can take it.
+        // offers the original's *Create New* menu. The widget is registered here,
+        // before the rows, so a row keeps its own press; the menu it opens is
+        // shown further down, once the view has said where its rows are.
         let in_trash = self.is_trash();
         let dir = self.current_dir();
         let bg_rect = child.available_rect_before_wrap();
+        // Nothing is known about where the view's content will be until it has
+        // drawn; each view records its own scroll area's viewport below.
+        self.view_area = None;
+        let mut background: Option<Response> = None;
         if bg_rect.width() > 8.0 && bg_rect.height() > 8.0 {
-            if in_trash {
-                // The Trash's own empty space, where the original puts the
-                // Trash actions. Its *Create New* menu has no meaning here —
-                // nothing made in the Trash could ever leave it — so the
-                // background carries *Empty Trash* alone, greyed out while
-                // there is nothing to empty (`FUN_0018db20`). Without this row
-                // the only way out of a full Trash was a right-click on a row
-                // or three levels into the app menu, which reads as "there is
-                // no way to empty the trash".
-                let empty = self.display_entries().is_empty();
-                let bg = child.interact(
-                    bg_rect,
-                    Id::new(("trash_background", self.id)),
-                    Sense::click(),
-                );
-                if !vctx.pick {
-                    bg.context_menu(|ui| trash_background_menu(ui, empty, vctx.reqs));
-                }
+            let id = if in_trash {
+                Id::new(("trash_background", self.id))
             } else {
-                let bg = child.interact(
-                    bg_rect,
-                    Id::new(("dir_background", self.id)),
-                    Sense::click(),
-                );
-                // What the menu needs, copied out of the pane and the clipboard
-                // before the closure borrows both.
-                let menu = BackgroundMenu {
-                    dir: dir.clone(),
-                    view: self.view,
-                    pictures: self.pictures,
-                    sort: self.sort,
-                    asc: self.asc,
-                    marked: self.sel.len(),
-                    can_paste: !vctx.clipboard.paths.is_empty(),
-                    new_docs: vctx.new_docs.clone(),
-                };
-                if !vctx.pick {
-                    bg.context_menu(|ui| background_menu(ui, &menu, vctx.reqs));
-                }
-            }
+                Id::new(("dir_background", self.id))
+            };
+            background = Some(child.interact(bg_rect, id, Sense::click()));
         }
 
         // Ctrl + wheel zooms the view, the same one-step-per-notch change the
@@ -541,6 +552,100 @@ impl Pane {
         }
 
         self.drop_tick(&child, vctx);
+
+        // A press on the view's own empty space lets go of the marking, the way
+        // the original does: a click between the items, or below them, or in a
+        // folder that holds nothing, marks nothing.
+        //
+        // The press itself is the evidence, not the background widget's
+        // `Response`: the rows' own widgets and the scroll area sit above that
+        // widget, so which of them egui hands a press to depends on the view and
+        // on what is under the pointer — a click on the gap between two icon
+        // cells reached the neighbouring cell, and a click in the wall's own
+        // bands was swallowed by the scroll area, so the old rule worked in some
+        // places and not others. The pointer's press position against the rects
+        // the view actually drew answers it the same way in all four views.
+        if let Some(pos) = ui.input(|i| {
+            if i.pointer.primary_pressed() {
+                i.pointer.press_origin()
+            } else {
+                None
+            }
+        }) {
+            let empty = self
+                .view_area
+                .is_some_and(|area| press_is_empty_space(pos, area, &self.row_hits));
+            // A popup over the view (an item's menu, the app menu, a window) is
+            // drawn in a layer of its own; a press that belongs to one is never a
+            // press on the view, even when it lands over the view's own area.
+            // `layer_id_at` answers `None` for the window's own background layer
+            // (the panels are not areas), so `None` means nothing sits above us.
+            let covered = egui::Popup::is_any_open(ui.ctx())
+                || ui
+                    .ctx()
+                    .layer_id_at(pos)
+                    .is_some_and(|layer| layer != ui.layer_id());
+            if empty && !covered {
+                // The cycle belongs to the item it started on; a press on the
+                // view's own space ends it, whether or not anything was marked.
+                self.click_cycle = None;
+                if self.clear_selection() {
+                    self.rename = None;
+                }
+            }
+        }
+
+        // The background menu, opened by the same rule the press above uses.
+        //
+        // `bg.context_menu()` asks the background widget whether *it* was
+        // right-clicked, and that is the fragile part: the rows and the scroll
+        // area sit above the background and take presses that land on them, and
+        // in a view whose content fills the window the scroll area itself swallows
+        // the press — so the menu came up on some empty spots and not others.
+        // Here the pointer is the evidence again: a secondary click that lands on
+        // the view's own empty space opens the menu at the pointer, and the
+        // widget's own answer is only a fallback. The Trash's background carries
+        // *Empty Trash* alone, greyed while there is nothing to empty
+        // (`FUN_0018db20`); a folder's carries the original's *Create New* menu.
+        if let Some(bg) = background {
+            if !vctx.pick {
+                let secondary_here = ui.input(|i| i.pointer.secondary_clicked()).then(|| {
+                    ui.input(|i| i.pointer.interact_pos())
+                });
+                let on_empty = secondary_here.flatten().is_some_and(|pos| {
+                    self.view_area
+                        .is_some_and(|area| press_is_empty_space(pos, area, &self.row_hits))
+                });
+                let set = if on_empty || bg.secondary_clicked() {
+                    Some(egui::SetOpenCommand::Bool(true))
+                } else if bg.clicked() {
+                    // A plain press on the background closes the menu it opened,
+                    // the same way the original's view does.
+                    Some(egui::SetOpenCommand::Bool(false))
+                } else {
+                    None
+                };
+                let popup = egui::Popup::menu(&bg).at_pointer_fixed().open_memory(set);
+                if in_trash {
+                    let empty = self.display_entries().is_empty();
+                    popup.show(|ui| trash_background_menu(ui, empty, vctx.reqs));
+                } else {
+                    // What the menu needs, copied out of the pane and the
+                    // clipboard before the closure borrows both.
+                    let menu = BackgroundMenu {
+                        dir: dir.clone(),
+                        view: self.view,
+                        pictures: self.pictures,
+                        sort: self.sort,
+                        asc: self.asc,
+                        marked: self.sel.len(),
+                        can_paste: !vctx.clipboard.paths.is_empty(),
+                        new_docs: vctx.new_docs.clone(),
+                    };
+                    popup.show(|ui| background_menu(ui, &menu, vctx.reqs));
+                }
+            }
+        }
 
         // Active view marker: a thin line along the top of the focused view.
         if vctx.split && vctx.active {
@@ -1338,7 +1443,9 @@ impl Pane {
         if self.scroll_to.is_some() {
             self.scroll_to = None;
         }
-        let _ = scroll;
+        // The viewport the rows live in, scroll bars excluded: a press inside it
+        // that lands on no row is a press on empty space (`Pane::ui`).
+        self.view_area = Some(scroll.inner_rect);
     }
 
     /// The name editor, drawn where the name sits: centred in a details row, on
@@ -1640,7 +1747,7 @@ impl Pane {
         }
         let content_h = rows.len() as f32 * cell_h;
         let area = self.page_area(ui, view_h, content_h);
-        theme::scroll_bars(ui, |ui| {
+        let scroll = theme::scroll_bars(ui, |ui| {
             let out = area
                 .show_rows(ui, cell_h, rows.len(), |ui, range| {
                     // A page of the grid is every cell in the window, not one row:
@@ -1677,6 +1784,9 @@ impl Pane {
         if self.scroll_to.is_some() {
             self.scroll_to = None;
         }
+        // The viewport the cells live in, scroll bars excluded: a press inside it
+        // that lands on no cell is a press on empty space (`Pane::ui`).
+        self.view_area = Some(scroll.inner_rect);
     }
 
     /// The picture options row: the same switches the gallery bar carries, so
@@ -2018,7 +2128,7 @@ impl Pane {
         let view_h = ui.available_height();
         let content_h = rows as f32 * row_h;
         let area = self.page_area(ui, view_h, content_h);
-        theme::scroll_bars(ui, |ui| {
+        let scroll = theme::scroll_bars(ui, |ui| {
             let out = area
                 .show_rows(ui, row_h, rows, |ui, range| {
                     self.per_page = range
@@ -2053,6 +2163,9 @@ impl Pane {
         if self.scroll_to.is_some() {
             self.scroll_to = None;
         }
+        // The viewport the cells live in, scroll bars excluded: a press inside it
+        // that lands on no cell is a press on empty space (`Pane::ui`).
+        self.view_area = Some(scroll.inner_rect);
     }
 
     fn draw_compact_cell(
@@ -2154,6 +2267,26 @@ impl Pane {
     // Shared row behaviour
     // -----------------------------------------------------------------------
 
+    /// Close the name field on `idx`, keeping what was typed in it. The third
+    /// click of the repeat-click cycle ends the edit this way, and so does the
+    /// fourth as it lets the marking go — a click that is not *in* the field still
+    /// means "that is the name". An empty name asks for nothing, and an unchanged
+    /// one asks for nothing either.
+    fn commit_rename(&mut self, idx: usize, vctx: &mut ViewCtx) {
+        let Some(edit) = self.rename.take() else {
+            return;
+        };
+        if edit.index != idx {
+            self.rename = Some(edit);
+            return;
+        }
+        if let Some(entry) = self.display_entries().get(idx) {
+            if let Some(text) = renamed_to(&edit.text, &entry.name) {
+                vctx.reqs.push(Request::Rename(entry.path.clone(), text));
+            }
+        }
+    }
+
     pub(crate) fn handle_row_interaction(
         &mut self,
         ui: &mut egui::Ui,
@@ -2167,7 +2300,7 @@ impl Pane {
         // The mark as it stood before this press: a click that lands on the one
         // item already marked is a second click on it, not a new selection.
         let marked_already = self.sel.len() == 1 && self.sel.contains(&idx);
-        let editing_here = self.rename.as_ref().is_some_and(|r| r.index == idx);
+        let entry = self.display_entries().get(idx).cloned();
         if resp.clicked() {
             // A press on any other row ends an open name editor: leaving it on
             // the row the person just clicked away from left a field open with
@@ -2179,34 +2312,67 @@ impl Pane {
             }
             let mods = ui.input(|i| i.modifiers);
             if mods.shift {
+                self.click_cycle = None;
                 self.select_range(idx);
             } else if mods.ctrl || mods.command {
+                self.click_cycle = None;
                 self.toggle_select(idx);
-            } else {
+            } else if vctx.pick || self.pictures || resp.double_clicked() {
+                // Not part of the cycle: the file dialog's rows only mark, the
+                // picture wall draws no name field, and the second press of a
+                // double click opens the item rather than walking the cycle.
+                self.click_cycle = None;
                 self.select_single(idx);
-            }
-            // Clicking the marked item again asks to rename it, as Explorer and
-            // Finder answer that click: the row is the thing meant, and the name
-            // is the only thing left to change. Not the press that marks it, not
-            // with Shift or Ctrl (that extends the mark), not the second press of
-            // a double click (that opens it), not while its own field is already
-            // open, and not on the picture wall, which draws no name field.
-            let plain = !mods.shift && !mods.ctrl && !mods.command;
-            let pick = vctx.pick;
-            if !pick
-                && click_asks_for_rename(marked_already, plain, resp.double_clicked(), self.pictures)
-                && !editing_here
-            {
-                if let Some(name) = self.display_entries().get(idx).map(|e| e.name.clone()) {
-                    self.rename = Some(crate::state::RenameState {
-                        index: idx,
-                        text: name,
-                        focus: false,
-                    });
+            } else {
+                // The repeat-click cycle, as the person asked for it: *1st click
+                // select, 2nd click rename (edit), 3rd click close rename edit,
+                // 4th click de-select.* The press that marks a row starts it; a
+                // press on the one row already marked starts at the second step,
+                // so a row reached by the keyboard asks for its field on the
+                // first click, and a plain click after a double click opens the
+                // cycle again from the start.
+                let stage = match &entry {
+                    Some(entry) => {
+                        let previous = self
+                            .click_cycle
+                            .as_ref()
+                            .map(|(path, stage)| (path.as_path(), *stage));
+                        next_click_stage(previous, &entry.path, marked_already)
+                    }
+                    None => CLICK_MARK,
+                };
+                self.click_cycle = entry
+                    .as_ref()
+                    .map(|entry| (entry.path.clone(), stage));
+                match stage {
+                    CLICK_MARK => self.select_single(idx),
+                    CLICK_RENAME => {
+                        self.select_single(idx);
+                        if let Some(entry) = entry {
+                            self.rename = Some(crate::state::RenameState {
+                                index: idx,
+                                text: entry.name.clone(),
+                                focus: false,
+                            });
+                        }
+                    }
+                    CLICK_CLOSE_RENAME => {
+                        // Close the field and keep what was typed in it: the
+                        // third click ends the edit, which is how a click away
+                        // from the name behaves in Explorer and Dolphin.
+                        self.select_single(idx);
+                        self.commit_rename(idx, vctx);
+                    }
+                    _ => {
+                        self.commit_rename(idx, vctx);
+                        self.click_cycle = None;
+                        self.clear_selection();
+                    }
                 }
             }
         }
         if resp.double_clicked() {
+            self.click_cycle = None;
             self.select_single(idx);
             let picture = self
                 .display_entries()
@@ -2452,6 +2618,34 @@ impl Pane {
                         {
                             vctx.reqs.push(Request::Resize(pictures));
                             ui.close();
+                        }
+                    }
+                }
+                // Added this round, as asked: *Rotate Image (CW)* and *Rotate
+                // Image (CCW)* — every marked picture turned a quarter turn,
+                // each into a new file beside itself. They appear only while a
+                // picture is marked, the same rule *Resize Image…* keeps.
+                {
+                    let pictures: Vec<std::path::PathBuf> = selected_paths
+                        .iter()
+                        .filter(|p| !p.is_dir() && crate::imagerotate::supported(p))
+                        .cloned()
+                        .collect();
+                    if !pictures.is_empty() {
+                        for (turn, hint) in [
+                            (
+                                crate::imagerotate::Turn::Clockwise,
+                                "Turn these pictures a quarter turn clockwise, each into a new file",
+                            ),
+                            (
+                                crate::imagerotate::Turn::AntiClockwise,
+                                "Turn these pictures a quarter turn anti-clockwise, each into a new file",
+                            ),
+                        ] {
+                            if ui.button(turn.label()).on_hover_text(hint).clicked() {
+                                vctx.reqs.push(Request::RotateImages(pictures.clone(), turn));
+                                ui.close();
+                            }
                         }
                     }
                 }

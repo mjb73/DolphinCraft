@@ -87,6 +87,16 @@ pub fn clamp_slide(secs: f32) -> f32 {
     secs.clamp(SLIDE_MIN, SLIDE_MAX)
 }
 
+/// Bring a details-panel scale into range, whatever wrote it: a settings file
+/// from before the panel could scale has no value for it and lands on 1.0.
+pub fn clamp_info_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(INFO_SCALE_MIN, INFO_SCALE_MAX)
+    } else {
+        INFO_SCALE_DEFAULT
+    }
+}
+
 /// Zoom by `factor` about `anchor` — a point measured from the middle of the
 /// pane the picture is drawn in — so whatever sits under the pointer stays
 /// under it. Without the anchor the picture slides away from the cursor, which
@@ -774,7 +784,7 @@ impl Pane {
             }
             area
         };
-        theme::scroll_bars(ui, |ui| {
+        let scroll = theme::scroll_bars(ui, |ui| {
         let out = area
             .show(ui, |ui| {
                 ui.add_space(GRID_PAD * 0.5);
@@ -842,6 +852,10 @@ impl Pane {
         if self.scroll_to.is_some() {
             self.scroll_to = None;
         }
+        // The viewport the cards live in, scroll bars excluded: a press inside it
+        // that lands on no card is a press on the wall's own empty space
+        // (`Pane::ui`).
+        self.view_area = Some(scroll.inner_rect);
     }
 
     fn draw_gallery_card(
@@ -1044,6 +1058,34 @@ pub struct PromptUi {
 /// prompt away and to bring it back.
 pub const PROMPT_HEADER_H: f32 = 22.0;
 
+/// The picture details panel's own text scale, which Ctrl and the wheel set
+/// while the pointer is over the panel. 1.0 is the designed size; the panel
+/// widens with the words, so text never grows into a fixed 312 px column.
+pub const INFO_SCALE_MIN: f32 = 0.8;
+pub const INFO_SCALE_MAX: f32 = 2.4;
+pub const INFO_SCALE_STEP: f32 = 1.12;
+pub const INFO_SCALE_DEFAULT: f32 = 1.0;
+/// The details panel's width at scale 1.0. The words scale from here.
+pub const INFO_PANEL_W: f32 = 340.0;
+
+/// Where the picture viewer's details panel sits: the right-hand side of the
+/// canvas, `INFO_PANEL_W × scale` wide, never wider than 70 % of the canvas or
+/// narrower than it needs to be for the scale. One function, so the drawing and
+/// the wheel that scales it cannot disagree about the area they cover.
+pub fn info_panel_rect(canvas: Rect, scale: f32) -> Rect {
+    let scale = if scale.is_finite() {
+        scale.clamp(INFO_SCALE_MIN, INFO_SCALE_MAX)
+    } else {
+        1.0
+    };
+    let margin = 10.0;
+    let w = (INFO_PANEL_W * scale).min((canvas.width() - 2.0 * margin).max(180.0));
+    Rect::from_min_max(
+        Pos2::new(canvas.right() - w - margin, canvas.top() + margin),
+        Pos2::new(canvas.right() - margin, canvas.bottom() - margin),
+    )
+}
+
 /// The title row of the prompt block: a fold arrow that points down while the
 /// block is open and right while it is folded, the word "Prompt", and the name
 /// of the tool that wrote the recipe on the right. The whole row is one hit
@@ -1051,8 +1093,21 @@ pub const PROMPT_HEADER_H: f32 = 22.0;
 ///
 /// Returns true when the person clicked it, and where the row was drawn.
 fn prompt_header(ui: &mut egui::Ui, open: bool, source: Option<&str>) -> (bool, egui::Rect) {
+    prompt_header_scaled(ui, open, source, 1.0, "Prompt")
+}
+
+/// The same title row at `scale` — the details panel's own text scale, so the
+/// row grows with the words beside it instead of staying 22 px under 20 px
+/// type.
+fn prompt_header_scaled(
+    ui: &mut egui::Ui,
+    open: bool,
+    source: Option<&str>,
+    scale: f32,
+    title: &str,
+) -> (bool, egui::Rect) {
     let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), PROMPT_HEADER_H),
+        Vec2::new(ui.available_width(), PROMPT_HEADER_H * scale),
         Sense::click(),
     );
     if resp.hovered() {
@@ -1061,8 +1116,8 @@ fn prompt_header(ui: &mut egui::Ui, open: bool, source: Option<&str>) -> (bool, 
     }
     // The arrow: a small solid triangle, filled while open and pointing right
     // while folded, the way a fold arrow reads everywhere else in this build.
-    let c = Pos2::new(rect.left() + 9.0, rect.center().y);
-    let s = 4.0;
+    let c = Pos2::new(rect.left() + 9.0 * scale, rect.center().y);
+    let s = 4.0 * scale;
     let arrow = if open {
         vec![
             Pos2::new(c.x - s, c.y - s * 0.55),
@@ -1079,10 +1134,10 @@ fn prompt_header(ui: &mut egui::Ui, open: bool, source: Option<&str>) -> (bool, 
     ui.painter()
         .add(egui::Shape::convex_polygon(arrow, theme::text_dim(), Stroke::NONE));
     ui.painter().text(
-        Pos2::new(rect.left() + 22.0, rect.center().y),
+        Pos2::new(rect.left() + 22.0 * scale, rect.center().y),
         Align2::LEFT_CENTER,
-        "Prompt",
-        FontId::proportional(12.0),
+        title,
+        FontId::proportional(12.0 * scale),
         theme::text(),
     );
     if let Some(src) = source {
@@ -1090,7 +1145,7 @@ fn prompt_header(ui: &mut egui::Ui, open: bool, source: Option<&str>) -> (bool, 
             Pos2::new(rect.right() - 2.0, rect.center().y),
             Align2::RIGHT_CENTER,
             src,
-            FontId::proportional(9.5),
+            FontId::proportional(9.5 * scale),
             theme::text_faint(),
         );
     }
@@ -1113,15 +1168,57 @@ fn prompt_header(ui: &mut egui::Ui, open: bool, source: Option<&str>) -> (bool, 
 /// is the person's own choice, kept between runs. While folded only the title
 /// row and one faint line of the prompt are drawn, so the picture and the rest
 /// of the panel get the room back.
+/// The prompt block the picture viewer's details panel shows: the settings
+/// first, then the prompt itself in a read-only box whose text can be selected
+/// with the mouse and copied with Ctrl+C, then the negative prompt, then where
+/// it came from. One scale for the lot — `prompt_panel_scaled` is the same
+/// block at a chosen text size, which is what Ctrl+wheel over the panel sets.
 pub fn prompt_panel(
     ui: &mut egui::Ui,
     meta: Option<&crate::imagemeta::ImageMeta>,
     picture: Option<&Path>,
     open: &mut bool,
 ) -> PromptUi {
+    prompt_panel_scaled(ui, meta, picture, open, 1.0, false)
+}
+
+/// The block as the picture viewer's details panel draws it: at `scale`, with
+/// the prompt and the negative prompt laid out at their full height instead of
+/// in their own little scroll boxes. The panel has one scroll bar of its own,
+/// and this is what lets that bar reach the end of a long prompt.
+pub fn prompt_panel_filled(
+    ui: &mut egui::Ui,
+    meta: Option<&crate::imagemeta::ImageMeta>,
+    picture: Option<&Path>,
+    open: &mut bool,
+    scale: f32,
+) -> PromptUi {
+    prompt_panel_scaled(ui, meta, picture, open, scale, true)
+}
+
+/// The same block with its words at `scale`. The file view's information panel
+/// asks for 1.0; the picture viewer passes the factor it keeps with the Ctrl
+/// and the wheel, and draws the block inside its own scroll area so a long
+/// prompt is reached by that one scroll bar rather than a second one inside it.
+pub fn prompt_panel_scaled(
+    ui: &mut egui::Ui,
+    meta: Option<&crate::imagemeta::ImageMeta>,
+    picture: Option<&Path>,
+    open: &mut bool,
+    scale: f32,
+    fill: bool,
+) -> PromptUi {
+    let scale = if scale.is_finite() {
+        scale.clamp(INFO_SCALE_MIN, INFO_SCALE_MAX)
+    } else {
+        1.0
+    };
     let mut out = PromptUi::default();
     let source = meta.map(|m| m.source.clone());
-    let (clicked, header_rect) = prompt_header(ui, *open, source.as_deref());
+    // The viewer's panel holds the settings too, so its title row says so; the
+    // file view's information panel is the same block under its own name.
+    let title = if fill { "Prompt & settings" } else { "Prompt" };
+    let (clicked, header_rect) = prompt_header_scaled(ui, *open, source.as_deref(), scale, title);
     out.header = Some(header_rect);
     if clicked {
         *open = !*open;
@@ -1140,8 +1237,8 @@ pub fn prompt_panel(
             if !first.is_empty() {
                 let w = (ui.available_width() - 24.0).max(40.0);
                 ui.label(
-                    egui::RichText::new(elide(ui, &first, w, FontId::proportional(10.5)))
-                        .size(10.5)
+                    egui::RichText::new(elide(ui, &first, w, FontId::proportional(10.5 * scale)))
+                        .size(10.5 * scale)
                         .color(theme::text_faint()),
                 );
             }
@@ -1153,12 +1250,12 @@ pub fn prompt_panel(
     let Some(m) = meta else {
         ui.label(
             egui::RichText::new("No generation prompt is stored in this picture.")
-                .size(11.5)
+                .size(11.5 * scale)
                 .color(theme::text_dim()),
         );
         ui.label(
             egui::RichText::new("Pictures made by common text-to-image tools carry theirs; photos usually do not.")
-                .size(10.5)
+                .size(10.5 * scale)
                 .color(theme::text_faint()),
         );
         return out;
@@ -1171,9 +1268,11 @@ pub fn prompt_panel(
     // Four ways out of the block: the whole prompt selected, the prompt alone,
     // the whole recipe, or a text file beside the picture.
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = 4.0 * scale;
         if ui
-            .add(egui::Button::new("Select all").small())
+            .add(egui::Button::new(
+                egui::RichText::new("Select all").size(10.5 * scale),
+            ).small())
             .on_hover_text("Select the whole prompt, so it can be read through before copying")
             .clicked()
         {
@@ -1185,7 +1284,9 @@ pub fn prompt_panel(
             out.message = Some("The whole prompt is selected — Ctrl+C copies it.".to_string());
         }
         if ui
-            .add(egui::Button::new("Copy prompt").small())
+            .add(egui::Button::new(
+                egui::RichText::new("Copy prompt").size(10.5 * scale),
+            ).small())
             .on_hover_text("Copy the prompt on its own")
             .clicked()
         {
@@ -1193,7 +1294,9 @@ pub fn prompt_panel(
             out.message = Some("Prompt copied to the clipboard.".to_string());
         }
         if ui
-            .add(egui::Button::new("Copy all").small())
+            .add(egui::Button::new(
+                egui::RichText::new("Copy all").size(10.5 * scale),
+            ).small())
             .on_hover_text("Copy the prompt, the negative prompt and the settings")
             .clicked()
         {
@@ -1201,7 +1304,7 @@ pub fn prompt_panel(
             out.message = Some("Prompt, negative prompt and settings copied.".to_string());
         }
         if ui
-            .add(egui::Button::new("Save").small())
+            .add(egui::Button::new(egui::RichText::new("Save").size(10.5 * scale)).small())
             .on_hover_text("Save the prompt in a text file next to the picture")
             .clicked()
         {
@@ -1223,31 +1326,27 @@ pub fn prompt_panel(
         }
     });
 
-    for (k, v) in &m.fields {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(format!("{k}:")).size(10.5).color(theme::text_dim()));
-            ui.label(
-                egui::RichText::new(elide(ui, v, 190.0, FontId::proportional(11.0)))
-                    .size(11.0)
-                    .strong()
-                    .color(theme::text()),
-            );
-        });
-    }
+    // The settings, as a card rather than a stack of plain lines: one measured
+    // label column, one value column that wraps instead of eliding, a hairline
+    // between rows. A model name is often longer than the panel is wide, and
+    // cutting it is exactly what "all the settings" is not.
     if !m.fields.is_empty() {
-        ui.add_space(3.0);
+        ui.add_space(6.0 * scale);
+        settings_heading(ui, "Settings", scale);
+        settings_card(ui, &m.fields, scale);
     }
 
-    // The prompt sits in a block that lays the whole text out and scrolls it
-    // itself, so a drag that runs past the bottom of the box keeps scrolling
-    // and keeps selecting — the person asked for selection to take scrolling
-    // into account. A text field clipped inside a scroll area could only ever
-    // select the part that happened to be in view.
-    let block = crate::selectable::text_block(
+    // The prompt sits in a block that lays the whole text out. In the details
+    // panel it is laid out at its full height — the panel has a scroll bar of
+    // its own — so no part of a long prompt is out of reach.
+    ui.add_space(6.0 * scale);
+    settings_heading(ui, "Prompt", scale);
+    let block = crate::selectable::text_block_scaled(
         ui,
         egui::Id::new("prompt-selectable-text"),
         &text,
-        150.0,
+        if fill { None } else { Some(150.0 * scale) },
+        11.5 * scale,
     );
     out.field = Some(block.rect);
     out.view = Some(block.view);
@@ -1257,25 +1356,110 @@ pub fn prompt_panel(
         egui::RichText::new(
             "Drag to select — the box scrolls when the drag reaches its edge. Ctrl+A selects all, Ctrl+C copies, Shift+click extends.",
         )
-        .size(9.5)
+        .size(9.5 * scale)
         .color(theme::text_faint()),
     );
 
     if let Some(neg) = &m.negative {
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new("Negative prompt")
-                .size(10.0)
-                .color(theme::text_faint()),
-        );
-        crate::selectable::text_block(
+        ui.add_space(6.0 * scale);
+        settings_heading(ui, "Negative prompt", scale);
+        crate::selectable::text_block_scaled(
             ui,
             egui::Id::new("negative-prompt-selectable-text"),
             neg,
-            96.0,
+            if fill { None } else { Some(96.0 * scale) },
+            11.5 * scale,
         );
     }
     out
+}
+
+/// A section name over a block in the details panel: small, spaced, faint, so
+/// the eye finds "Settings" and "Prompt" without them competing with the text.
+fn settings_heading(ui: &mut egui::Ui, text: &str, scale: f32) {
+    ui.label(
+        egui::RichText::new(text.to_ascii_uppercase())
+            .size(9.5 * scale)
+            .color(theme::text_faint()),
+    );
+    ui.add_space(1.0 * scale);
+}
+
+/// The generation settings as a card: a dim label column and a value column,
+/// both measured, wrapping rather than eliding, with a hairline between rows.
+fn settings_card(ui: &mut egui::Ui, fields: &[(String, String)], scale: f32) {
+    if fields.is_empty() {
+        return;
+    }
+    let pad = 8.0 * scale;
+    let gap = 12.0 * scale;
+    let row_gap = 5.0 * scale;
+    let label_font = FontId::proportional(10.5 * scale);
+    let value_font = FontId::proportional(11.5 * scale);
+    let w = ui.available_width().max(60.0);
+    // The label column is as wide as the longest label at this size, so values
+    // line up and a two-word label ("CFG scale") still fits whole.
+    let label_w = fields
+        .iter()
+        .map(|(k, _)| {
+            ui.painter()
+                .layout_no_wrap(k.clone(), label_font.clone(), theme::text_dim())
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max)
+        + gap;
+    let value_w = (w - 2.0 * pad - label_w).max(48.0);
+    let mut laid: Vec<(std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>)> =
+        Vec::with_capacity(fields.len());
+    let mut content = 0.0;
+    for (k, v) in fields {
+        let lg = ui
+            .painter()
+            .layout_no_wrap(k.clone(), label_font.clone(), theme::text_dim());
+        let vg = ui
+            .painter()
+            .layout(v.clone(), value_font.clone(), theme::text(), value_w);
+        content += lg.size().y.max(vg.size().y) + row_gap;
+        laid.push((lg, vg));
+    }
+    content -= row_gap;
+    let height = content + 2.0 * pad;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4.0, theme::c(33, 37, 40));
+    painter.rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0, theme::separator()),
+        egui::StrokeKind::Inside,
+    );
+    let mut y = rect.top() + pad;
+    let n = laid.len();
+    for (i, (lg, vg)) in laid.into_iter().enumerate() {
+        let row_h = lg.size().y.max(vg.size().y);
+        painter.galley(
+            Pos2::new(rect.left() + pad, y + (row_h - lg.size().y) * 0.5),
+            lg,
+            theme::text_dim(),
+        );
+        painter.galley(
+            Pos2::new(rect.left() + pad + label_w, y + (row_h - vg.size().y) * 0.5),
+            vg,
+            theme::text(),
+        );
+        y += row_h;
+        if i + 1 < n {
+            y += row_gap;
+            painter.line_segment(
+                [
+                    Pos2::new(rect.left() + pad, y - row_gap * 0.5),
+                    Pos2::new(rect.right() - pad, y - row_gap * 0.5),
+                ],
+                Stroke::new(1.0, theme::separator()),
+            );
+        }
+    }
 }
 
 /// Shorten a name to `max_w` with an ellipsis, measured with the same font it
@@ -1448,6 +1632,12 @@ pub struct Viewer {
     pub fullscreen_done: bool,
     /// The prompt read for the picture on screen, with the path it belongs to.
     pub meta: Option<(PathBuf, Option<crate::imagemeta::ImageMeta>)>,
+    /// The details panel's own text scale: set with Ctrl and the wheel while
+    /// the pointer is over it, kept in the settings between runs.
+    pub info_scale: f32,
+    /// The panel's wheel state, kept apart from the picture's so scaling the
+    /// words and zooming the picture cannot eat each other's notches.
+    pub info_wheel: Wheel,
 }
 
 impl Viewer {
@@ -1468,6 +1658,8 @@ impl Viewer {
             fullscreen: play,
             fullscreen_done: false,
             meta: None,
+            info_scale: INFO_SCALE_DEFAULT,
+            info_wheel: Wheel::default(),
         };
         if play {
             v.slide = Some(Slide::new(SLIDE_DEFAULT));
@@ -1736,6 +1928,7 @@ impl crate::App {
         let interval = clamp_slide(self.config.slide_secs);
         let fade = self.config.slide_fade;
         let mut viewer = Viewer::new(dir, items, index, play);
+        viewer.info_scale = clamp_info_scale(self.config.info_scale);
         if let Some(slide) = viewer.slide.as_mut() {
             slide.interval = interval;
             slide.fade = fade;
@@ -1933,6 +2126,41 @@ impl crate::App {
                 let path = viewer.current().cloned().unwrap_or_default();
                 let tex = self.big.get(ctx, &path);
 
+                // The details panel is painted over the canvas, so while it is
+                // up its own area belongs to it rather than to the picture
+                // underneath. One rect, computed here, is what both the wheel
+                // below and the panel at the end of this frame use.
+                let info_rect =
+                    viewer.show_info.then(|| info_panel_rect(canvas, viewer.info_scale));
+                let over_info = info_rect.is_some_and(|r| {
+                    ui.input(|i| i.pointer.hover_pos())
+                        .is_some_and(|p| r.contains(p))
+                });
+
+                // Ctrl and the wheel over the panel scales its words — the way
+                // a page scales in a browser. One notch is one step, through the
+                // same duplicate-notch guard the picture's zoom uses, and the
+                // wheel events are taken out of the frame so the panel's scroll
+                // bar does not also move while its type is being resized.
+                if over_info && ui.input(|i| i.modifiers.command) {
+                    let units = wheel_units_in_frame(ui);
+                    let time = ui.input(|i| i.time);
+                    let steps = viewer.info_wheel.steps(time, units);
+                    if steps != 0 {
+                        let clamped = clamp_info_scale(
+                            viewer.info_scale * INFO_SCALE_STEP.powi(steps.min(6)),
+                        );
+                        if (clamped - viewer.info_scale).abs() > f32::EPSILON {
+                            viewer.info_scale = clamped;
+                        }
+                        ui.input_mut(|i| {
+                            i.events
+                                .retain(|e| !matches!(e, egui::Event::MouseWheel { .. }))
+                        });
+                        ui.ctx().request_repaint();
+                    }
+                }
+
                 // ---- picture area ----------------------------------------
                 // A comparison handles its own pointer: each picture has to be
                 // zoomed and panned on its own (or together while synced), so a
@@ -1952,7 +2180,7 @@ impl crate::App {
                             viewer.fit = false;
                         }
                     }
-                    if drag.hovered() {
+                    if drag.hovered() && !over_info {
                         // One notch is one step: the wheel is read as events, not
                         // as a smoothed delta that lasts a dozen frames.
                         let units = wheel_units_in_frame(ui);
@@ -2344,52 +2572,93 @@ impl crate::App {
                 // "extract meta data from prompt": the same block the
                 // information panel shows, laid over the picture so the person
                 // can read the prompt without leaving the slideshow.
-                if viewer.show_info {
-                    let panel = Rect::from_min_max(
-                        Pos2::new(canvas.right() - 312.0, canvas.top() + 10.0),
-                        Pos2::new(canvas.right() - 10.0, canvas.bottom() - 10.0),
-                    );
+                // The details panel: the picture's recipe laid over the right
+                // of the canvas. It is one plate with one scroll bar, and its
+                // words scale with Ctrl and the wheel, so a long prompt is read
+                // by scrolling the panel rather than fighting a 150 px box.
+                if let Some(panel) = info_rect {
+                    let scale = clamp_info_scale(viewer.info_scale);
+                    let pad = 10.0 * scale.max(0.85);
                     // The viewer's control panel is a palette surface, not a black
                     // slab: its labels are drawn in the palette's text colour, which
                     // is light in dark mode and dark in light mode.
                     let panel_bg = theme::c(22, 26, 30);
                     ui.painter().rect_filled(
                         panel,
-                        CornerRadius::same(6),
+                        CornerRadius::same(8),
                         Color32::from_rgba_unmultiplied(
                             panel_bg.r(),
                             panel_bg.g(),
                             panel_bg.b(),
-                            236,
+                            246,
                         ),
                     );
                     ui.painter().rect_stroke(
                         panel,
-                        CornerRadius::same(6),
+                        CornerRadius::same(8),
                         Stroke::new(1.0, theme::separator()),
                         egui::StrokeKind::Inside,
                     );
-                    let inner = panel.shrink(10.0);
+                    let inner = panel.shrink(pad);
                     ui.scope_builder(
                         egui::UiBuilder::new()
                             .max_rect(inner)
                             .layout(Layout::top_down(Align::Min)),
                         |ui| {
-                            ui.set_clip_rect(inner);
-                            let shown = prompt_panel(
-                                ui,
-                                viewer.meta.as_ref().and_then(|(_, m)| m.as_ref()),
-                                viewer.meta.as_ref().map(|(p, _)| p.as_path()),
-                                &mut prompt_open,
-                            );
-                            if let Some(msg) = shown.message {
-                                prompt_message = Some(msg);
-                            }
+                            ui.set_clip_rect(panel);
+                            // What the panel is, and the size its words are at,
+                            // so the Ctrl+wheel gesture is discoverable.
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Picture details")
+                                        .size(11.5 * scale)
+                                        .strong()
+                                        .color(theme::text()),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{}% · Ctrl+wheel",
+                                            (scale * 100.0).round() as i32
+                                        ))
+                                        .size(9.5 * scale)
+                                        .color(theme::text_faint()),
+                                    );
+                                });
+                            });
+                            ui.add_space(3.0 * scale);
+                            ui.separator();
+                            // The bar stays visible: a panel that quietly runs
+                            // on past its own bottom edge reads as text being
+                            // cut off, which is the very complaint this panel
+                            // was rebuilt for.
+                            egui::ScrollArea::vertical()
+                                .id_salt("info_panel_scroll")
+                                .auto_shrink([false, false])
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
+                                .show(ui, |ui| {
+                                    // The scroll bar gets its own strip, or the
+                                    // last word of every wrapped line sits under it.
+                                    let w = (ui.available_width() - 12.0).max(80.0);
+                                    ui.set_width(w);
+                                    let shown = prompt_panel_filled(
+                                        ui,
+                                        viewer.meta.as_ref().and_then(|(_, m)| m.as_ref()),
+                                        viewer.meta.as_ref().map(|(p, _)| p.as_path()),
+                                        &mut prompt_open,
+                                        scale,
+                                    );
+                                    if let Some(msg) = shown.message {
+                                        prompt_message = Some(msg);
+                                    }
+                                });
                         },
                     );
                 }
 
-                if let Some(slide) = viewer.slide.as_mut() {
+if let Some(slide) = viewer.slide.as_mut() {
                     if slide.tick(now) {
                         slide_due = true;
                     }
@@ -2452,6 +2721,16 @@ impl crate::App {
         if prompt_open != self.config.prompt_open {
             self.config.prompt_open = prompt_open;
             self.config_dirty = true;
+        }
+        // The details panel's text size is the person's too: Ctrl and the wheel
+        // set it while the panel is up, and it is written out with the rest of
+        // the settings so the next picture comes back at the size they chose.
+        if let Some(v) = self.viewer.as_ref() {
+            let scale = clamp_info_scale(v.info_scale);
+            if (scale - self.config.info_scale).abs() > 0.001 {
+                self.config.info_scale = scale;
+                self.config_dirty = true;
+            }
         }
         if let Some(v) = self.viewer.as_ref() {
             if v.slide.is_some() {
