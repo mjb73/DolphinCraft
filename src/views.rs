@@ -15,6 +15,10 @@ use crate::NewKind;
 /// Room kept for the "…" that stands in for the elided start of a path.
 const LEADER_W: f32 = 12.0;
 
+/// The copy button at the right end of a location bar, plus the gap before it.
+/// Reserved out of the crumbs' room so nothing is drawn under it.
+const LOCATION_COPY_W: f32 = 28.0;
+
 pub struct ViewCtx<'a> {
     pub thumbs: &'a mut ThumbCache,
     /// Added feature: the answer to "what is inside this folder", for the
@@ -694,6 +698,12 @@ impl Pane {
             )
             .on_hover_text("Click to type or paste a location (Ctrl+L)");
         let mut crumb_clicked = false;
+        let mut copied = false;
+        // The copy button sits at the bar's right end, inside it, so it is in
+        // the same place in the toolbar's bar and in a split view's own one —
+        // both draw this function. Its width is taken out of the crumbs' room
+        // first, or the last segment would run under the button.
+        let bar_row = ui.max_rect();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let crumbs = self.breadcrumbs();
@@ -711,7 +721,7 @@ impl Pane {
                 })
                 .collect();
             let sep = 10.0;
-            let avail = (ui.available_width() - LEADER_W - 2.0).max(0.0);
+            let avail = (ui.available_width() - LEADER_W - 2.0 - LOCATION_COPY_W).max(0.0);
             let mut start = 0usize;
             let mut total: f32 =
                 widths.iter().sum::<f32>() + sep * crumbs.len().saturating_sub(1) as f32;
@@ -770,8 +780,10 @@ impl Pane {
                 }
             }
             // The empty stretch after the last breadcrumb: this is the part of
-            // the original's bar that turns into a text field when clicked.
-            let rest = ui.available_width();
+            // the original's bar that turns into a text field when clicked. It
+            // stops short of the copy button, so its hover plate does not run
+            // under it.
+            let rest = ui.available_width() - LOCATION_COPY_W;
             if rest > 4.0 {
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(rest, 22.0), Sense::hover());
@@ -784,7 +796,24 @@ impl Pane {
                 }
             }
         });
-        if bar.clicked() && !crumb_clicked {
+        {
+            let mut tail = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(bar_row)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            let copy = glyph_button(
+                &mut tail,
+                "copy",
+                "Copy this location to the clipboard",
+            );
+            if copy.clicked() {
+                copied = true;
+                ui.ctx().copy_text(self.display_path());
+                reqs.push(Request::Toast("Location copied.".into()));
+            }
+        }
+        if bar.clicked() && !crumb_clicked && !copied {
             self.begin_location_edit();
         }
     }

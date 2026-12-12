@@ -1838,6 +1838,25 @@ pub fn draw_glyph(painter: &egui::Painter, rect: Rect, glyph: &str, tint: Color3
             );
             painter.line_segment([Pos2::new(c.x, c.y - s * 1.1), Pos2::new(c.x, c.y + s * 1.1)], st);
         }
+        // Copy: a sheet behind a sheet. The back one is only its top and left
+        // edges — enough to read as a second page, and no knockout fill, so the
+        // glyph stands on whatever the button is drawn over (the bar, or the
+        // bar hovered).
+        "copy" => {
+            // Two sheets, each with an opaque interior — at a glyph this small a
+            // 1.7 px stroke on a 6 px page fills it solid and the pair reads as a
+            // blob, so this one draws its pages a size up with a thinner line and
+            // overlaps them by a third of a sheet.
+            let thin = Stroke::new(1.3, tint);
+            let sheet = Vec2::splat(s * 1.55);
+            let front = Rect::from_min_size(
+                Pos2::new(c.x - s * 1.2, c.y - s * 1.2 + s * 0.4),
+                sheet,
+            );
+            for r in [front.translate(Vec2::new(s * 0.6, -s * 0.6)), front] {
+                painter.rect_stroke(r, CornerRadius::same(1), thin, egui::StrokeKind::Inside);
+            }
+        }
         "search" => {
             painter.circle_stroke(Pos2::new(c.x - s * 0.2, c.y - s * 0.2), s * 0.75, st);
             painter.line_segment(

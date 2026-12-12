@@ -452,6 +452,29 @@ impl App {
             self.pane_mut().previews = previews;
             self.config_dirty = true;
         }
+        // Added feature, asked for by the person: the view follows what the
+        // folder holds when an address is opened. A setting, so it reaches every
+        // pane of every tab at once rather than only the one in front.
+        let mut auto_view = self.config.auto_view;
+        if ui
+            .checkbox(&mut auto_view, "View From Contents")
+            .on_hover_text(
+                "Opening a folder picks its view: more folders → Icons, more files → Details, \
+                 more pictures → Pictures",
+            )
+            .changed()
+        {
+            self.config.auto_view = auto_view;
+            self.config_dirty = true;
+            for tab in self.tabs.iter_mut() {
+                for pane in tab.panes.iter_mut() {
+                    pane.auto_view = auto_view;
+                }
+            }
+            if auto_view {
+                self.pane_mut().apply_auto_view();
+            }
+        }
         // Added feature: the picture gallery, and its viewer for whichever
         // picture is selected.
         let mut pictures = self.pane().pictures;

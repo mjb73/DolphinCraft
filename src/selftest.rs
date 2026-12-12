@@ -1148,6 +1148,74 @@ pub fn run() -> i32 {
         })(),
     );
 
+    // ---- the view that suits what the folder holds ----------------------
+    r.check(
+        "opening a folder picks the view its contents suit, and keeps the zoom memories",
+        (|| {
+            use crate::state::{view_for_contents, ViewMode};
+            // The rule: the kind the folder mostly holds decides. Equal counts
+            // and an empty folder stay on the factory view.
+            let truth: [((usize, usize, usize), (ViewMode, bool)); 6] = [
+                ((4, 1, 0), (ViewMode::Icons, false)),
+                ((1, 4, 0), (ViewMode::Details, false)),
+                ((0, 3, 0), (ViewMode::Details, false)),
+                ((2, 0, 9), (ViewMode::Icons, true)),
+                ((6, 0, 2), (ViewMode::Icons, false)),
+                ((0, 0, 0), (ViewMode::Icons, false)),
+            ];
+            for ((f, d, i), want) in truth {
+                let got = view_for_contents(f, d, i);
+                if got != want {
+                    return Err(format!(
+                        "{f} folders / {d} files / {i} pictures gave {} (wall {}), wanted {} (wall {})",
+                        got.0.label(),
+                        got.1,
+                        want.0.label(),
+                        want.1
+                    ));
+                }
+            }
+            // End to end: a real listing, a real pane, the zoom memories held.
+            let photos = base.join("autoview-photos");
+            for i in 0..5 {
+                write(&photos.join(format!("p{i}.png")), b"picture bytes")?;
+            }
+            let mut pane = crate::state::Pane::new(90, photos);
+            if !pane.pictures {
+                return Err("a folder of five pictures did not open the picture wall".into());
+            }
+            pane.zoom = [9, 12, 17];
+            pane.thumb_px = 175.0;
+            let docs = base.join("autoview-docs");
+            write(&docs.join("one.txt"), b"a")?;
+            write(&docs.join("two.txt"), b"b")?;
+            write(&docs.join("three.txt"), b"c")?;
+            fs::create_dir_all(docs.join("sub")).map_err(|e| e.to_string())?;
+            pane.navigate(docs.clone());
+            if pane.pictures || pane.view != ViewMode::Details {
+                return Err(format!("a folder of three files gave {}", pane.view.label()));
+            }
+            if pane.zoom != [9, 12, 17] || (pane.thumb_px - 175.0).abs() > 0.01 {
+                return Err("the pick changed a zoom memory".into());
+            }
+            // Off: the view the person chose is left alone across addresses.
+            pane.auto_view = false;
+            pane.view = ViewMode::Compact;
+            let folders = base.join("autoview-folders");
+            for name in ["a", "b", "c", "d"] {
+                fs::create_dir_all(folders.join(name)).map_err(|e| e.to_string())?;
+            }
+            pane.navigate(folders);
+            if pane.view != ViewMode::Compact {
+                return Err(format!(
+                    "with the rule off the view changed to {}",
+                    pane.view.label()
+                ));
+            }
+            Ok("rule and pane agree, zoom untouched".into())
+        })(),
+    );
+
     r.check(
         "a pasted address for a file opens its folder and selects the file",
         (|| {
@@ -4616,6 +4684,10 @@ pub fn run() -> i32 {
                 write(&root.join(name), b"x")?;
             }
             let mut pane = Pane::new(41, root.clone());
+            // The view is chosen by hand here, so the contents rule must be off
+            // before the address is opened: with it on, `load` would pick the
+            // details list for four files and nothing would measure a cell.
+            pane.auto_view = false;
             pane.view = ViewMode::Compact;
             pane.load(root.clone());
             let ctx = egui::Context::default();

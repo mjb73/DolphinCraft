@@ -191,6 +191,32 @@ impl ViewMode {
     }
 }
 
+/// Added feature, asked for by the person: the view that suits what a folder
+/// holds. Three counted kinds, and the one that is what the folder *mostly*
+/// holds decides the view:
+///
+/// - pictures outnumber both the folders and the other files → the picture wall
+///   (`pictures` = true, the wall is not a `ViewMode`);
+/// - otherwise more folders than other files → the icon grid;
+/// - otherwise more other files than folders → the details list;
+/// - otherwise (equal, or an empty folder) → the icon grid, the factory view.
+///
+/// Images are counted apart from `files`, so a folder of 50 photos with two
+/// sub-folders is a picture folder, not a folder of files. The test is one
+/// function so `--selftest` can hold the truth table instead of the UI.
+pub fn view_for_contents(folders: usize, files: usize, images: usize) -> (ViewMode, bool) {
+    if images > folders && images > files {
+        return (ViewMode::Icons, true);
+    }
+    if folders > files {
+        return (ViewMode::Icons, false);
+    }
+    if files > folders {
+        return (ViewMode::Details, false);
+    }
+    (ViewMode::Icons, false)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
     Name,
@@ -503,6 +529,14 @@ pub struct Pane {
     /// saves only the folder's own sort role and order in its view properties.
     pub preferred_desc: [Option<bool>; 4],
     pub view: ViewMode,
+    /// Added feature, asked for by the person: when a new address is opened,
+    /// choose the view that suits what the folder holds (`view_for_contents`)
+    /// instead of carrying the last folder's view in. The pane's zoom memories
+    /// are not touched, so each view keeps the size it was last left at. A
+    /// manual choice holds for the visit and is replaced on the next address
+    /// change; `reload` (a refresh) never re-picks. Set from
+    /// `config.auto_view`.
+    pub auto_view: bool,
     /// The previews-on ladder. The original keeps **two** sizes per view mode,
     /// `IconSize` and `PreviewSize`, and `DolphinItemListView::setZoomLevel`
     /// @0x26dec0 writes the new size into whichever is in force: `PreviewSize`
@@ -640,6 +674,7 @@ impl Pane {
             folders_first: true,
             preferred_desc: [None; 4],
             view: ViewMode::Icons,
+            auto_view: true,
             zoom: theme::default_zoom(true),
             zoom_plain: theme::default_zoom(false),
             pictures: false,
@@ -735,6 +770,39 @@ impl Pane {
         // A drag in flight belongs to the folder that was on screen.
         self.drag = None;
         self.reload();
+        // A new address brings the view that suits it (added feature, asked for
+        // by the person). A refresh in place does not: `reload` above is the
+        // only listing step, and the pick runs here, so F5 cannot replace a view
+        // the person chose while looking at this folder.
+        if self.auto_view {
+            self.apply_auto_view();
+        }
+    }
+
+    /// Added feature, asked for by the person: set the view from what the folder
+    /// holds — see `view_for_contents` for the rule. The Trash keeps whatever
+    /// view it was in (its listing is not a folder's contents), and neither zoom
+    /// ladder nor the wall's pixel size is touched, so every view keeps the size
+    /// it was last left at.
+    pub fn apply_auto_view(&mut self) {
+        if self.is_trash() {
+            return;
+        }
+        let mut folders = 0usize;
+        let mut files = 0usize;
+        let mut images = 0usize;
+        for entry in &self.all {
+            if entry.is_dir {
+                folders += 1;
+            } else if entry.is_image() {
+                images += 1;
+            } else {
+                files += 1;
+            }
+        }
+        let (view, wall) = view_for_contents(folders, files, images);
+        self.view = view;
+        self.set_pictures(wall);
     }
 
     /// Added feature: turn the wall's "Sub-folders" switch on or off. On starts

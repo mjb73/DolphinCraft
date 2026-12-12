@@ -627,6 +627,29 @@ empty end of the bar → field with the path selected; `Ctrl+V` with a path on t
 clipboard → `/home/mjbayes/Pictures` in the field; Enter → the folder opens with
 breadcrumbs back and the other pane untouched.
 
+**Asked for by the person: a small copy button at the right end of the bar.**
+"I'd like next to the address bar a small copy button that copies the address."
+It is drawn inside the bar's own last stretch — `LOCATION_COPY_W` (28 px) is
+taken out of the crumbs' room and out of the hover plate's width first, so the
+current folder can never be drawn under it — and it is the same widget in the
+toolbar's bar and in a split view's per-pane bar, because both draw
+`Pane::breadcrumb_ui`. A click copies `Pane::display_path()` through the very
+call the crumb menu's *Copy Location* already makes (`ui.ctx().copy_text`), says
+"Location copied." in the toast, and deliberately does **not** switch the bar to
+a text field: the press is marked `copied` and the bar's own
+`if bar.clicked() && !crumb_clicked && !copied { begin_location_edit() }` skips
+it. The picture is a new glyph, `theme::draw_glyph("copy")` — two overlapping
+sheets, drawn with a thinner 1.3 px line and a size up from the other glyphs,
+because at this glyph's 11 px a 1.7 px stroke on a 6 px page fills it solid and
+the pair read as a blob in the first screenshot.
+
+Checked on a virtual display (`Xvfb :99`, a copy of the person's config): the
+button draws as two sheets at the bar's right end with no overlap on the
+breadcrumbs, and a click on it in a live window raises the "Location copied."
+toast while the bar stays in breadcrumbs (`app/shots/` capture in the session
+that made it). `--selftest` at that build: 180 PASS, "all checks passed".
+
+
 **A path with `..` in it no longer leaves a phantom segment (fixed this round).**
 Found by opening the rebuild with `--dir …/app/../checks/demo`: the breadcrumb is
 built from the path's plain components, so it drew `… dolphin > app > checks >
@@ -2184,6 +2207,58 @@ the cell grew past the narrow width there. Measured: the name is 328 px, its cel
 
 Photographed (`app/shots/compact-names.png`) on a folder of fourteen names from
 `db` to the 53-character one: two columns, every name complete.
+
+## The view follows what the folder holds (asked for by the person)
+
+The person's words: *"set the default view for each folder based on the
+configuration. If there are more folders than files at the active address, choose
+icons view when switching to that address. If there are more files (non image
+files) than folders, choose the details view. If there are more images than folders
+choose the Pictures view. The last selected zoom level for that view should be
+remembered for the next time."*
+
+The rule is one function — `state::view_for_contents(folders, files, images)` —
+so `--selftest` holds the truth table instead of the window. Images are counted
+apart from `files`, which is what "non image files" asks for; the folder that is
+opened is the one that decides, and an image is `Entry::is_image()`, the same
+predicate the viewer and the picture wall use.
+
+| folders | other files | pictures | view |
+| --- | --- | --- | --- |
+| most | fewer | fewer | Icons |
+| fewer | most | fewer | Details |
+| fewer | fewer | most | Pictures (`pictures = true`) |
+| equal, or an empty folder | | | Icons (the factory view) |
+
+Order matters: **the pictures branch is asked first**, so a photo library sorted
+into two sub-folders (`2 folders / 0 files / 500 pictures`) opens the wall rather
+than the icon grid, where the literal "more folders than files" would have put it.
+Otherwise the person's own order is kept — folders against other files, and the
+details list when the files win.
+
+Where it runs, and what it does not touch:
+
+- **`Pane::load`** — the one step every address change goes through (`navigate`,
+  `go_back`, `go_forward`, `go_up`, the Places rows, a double-click, a typed
+  address, `--dir`), calls `Pane::apply_auto_view` after the listing. `reload` —
+  a refresh, a sort, a delete — never re-picks, so a view chosen by hand holds for
+  the visit.
+- **The Trash keeps its view.** Its listing is not a folder's contents.
+- **The four zoom memories are untouched** (`zoom[0..2]`, `thumb_px`): switching
+  view is a pointer into the ladder that view already remembers, so the wall comes
+  back at the thumbnail height it was left at. `--selftest` sets both ladders and
+  `thumb_px`, navigates twice, and asserts they are byte-identical.
+- **The starting address is an address**: `pane_from_config` applies the rule when
+  `config.auto_view` is on, after the hidden-entry reload so the count sees the
+  final listing. A restored tab keeps the view the tab was saved with — a session
+  restore is not a switch.
+- **The switch** is `View From Contents` in the app menu's *View* group
+  (`config.auto_view`, `#[serde(default = "yes")]`, so a settings file written
+  before the key exists turns it on). Ticking it re-picks the folder on screen and
+  reaches every pane of every tab.
+- **A check that sets a view by hand must turn the rule off first** — the compact
+  column check was setting `pane.view = Compact` and then calling `load`, which now
+  picks Details for four files and measures nothing.
 
 ## A zoom memory per view (asked for by the person)
 

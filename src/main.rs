@@ -922,6 +922,7 @@ pub(crate) fn apply_defaults(pane: &mut Pane) {
 /// (`DolphinView::updateDefaultZoomLevel` @0x27dd60, `ViewProperties` @0x29fdd0).
 pub fn pane_from_config(id: usize, path: std::path::PathBuf, cfg: &Config) -> Pane {
     let mut pane = Pane::new(id, path);
+    pane.auto_view = cfg.auto_view;
     pane.view = ViewMode::from_index(cfg.view.min(2));
     pane.zoom = cfg.zoom;
     pane.zoom_plain = cfg.zoom_plain;
@@ -942,6 +943,12 @@ pub fn pane_from_config(id: usize, path: std::path::PathBuf, cfg: &Config) -> Pa
         pane.reload();
     }
     pane.sort_entries();
+    // The address that opens first is an address like any other: with the rule
+    // on it brings the view that suits it, and the pick runs on the final
+    // listing (after the hidden-entry reload above).
+    if cfg.auto_view {
+        pane.apply_auto_view();
+    }
     pane
 }
 
@@ -1022,8 +1029,14 @@ impl App {
             pane.set_zoom_level(z);
         }
         // Added feature: the gallery's own last state, restored like the rest of
-        // the window's furniture.
-        pane.pictures = cfg.pictures || start_pictures;
+        // the window's furniture. `--pictures` still forces the wall up, and the
+        // contents rule's own pick stands when neither the flag nor a saved
+        // setting has anything to say.
+        if start_pictures {
+            pane.set_pictures(true);
+        } else if !cfg.auto_view {
+            pane.pictures = cfg.pictures;
+        }
         // `--below`: the wall looking inside the folders below, so the switch
         // can be photographed without a mouse. Only with the wall up.
         if start_below && pane.pictures {
@@ -1330,6 +1343,7 @@ impl App {
         if tab.panes.len() == 1 {
             let path = tab.panes[0].path.clone();
             let mut pane = Pane::new(id, path);
+            pane.auto_view = self.config.auto_view;
             pane.view = view;
             pane.zoom = zoom;
             tab.panes.push(pane);
@@ -1350,7 +1364,12 @@ impl App {
         let id = self.next_pane_id;
         self.next_pane_id += 1;
         let mut pane = Pane::new(id, path);
-        pane.view = ViewMode::from_index(self.config.view);
+        pane.auto_view = self.config.auto_view;
+        if self.config.auto_view {
+            pane.apply_auto_view();
+        } else {
+            pane.view = ViewMode::from_index(self.config.view);
+        }
         pane.zoom = self.config.zoom;
         pane.show_hidden = self.config.show_hidden;
         pane.previews = self.config.previews;

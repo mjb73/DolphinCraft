@@ -309,6 +309,14 @@ pub struct Config {
     pub previews: bool,
     #[serde(default = "details")]
     pub view: usize,
+    /// Added feature, asked for by the person: pick the view from what a folder
+    /// holds when an address is opened — more folders than other files draws the
+    /// icon grid, more other files than folders the details list, and a folder
+    /// whose pictures outnumber both the picture wall (see
+    /// `state::view_for_contents`). On by default; each view keeps the zoom it
+    /// was last left at either way.
+    #[serde(default = "yes")]
+    pub auto_view: bool,
     #[serde(default = "default_zoom")]
     pub zoom: [u8; 3],
     /// The previews-off ladder (`IconSize`): levels 2, 0, 0, from the measured
@@ -611,6 +619,7 @@ impl Default for Config {
             // updateDefaultZoomLevel @0x27dd60). Measured on a fresh profile:
             // icons view, 64 px tiles.
             view: 0,
+            auto_view: true,
             zoom: crate::theme::default_zoom(true),
             zoom_plain: crate::theme::default_zoom(false),
             folders_first: true,

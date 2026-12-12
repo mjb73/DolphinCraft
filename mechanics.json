@@ -2253,6 +2253,12 @@
       "source": "asked for by the person: filenames must not be truncated in the compact view. The old fixed five-font-height cell showed four characters and an ellipsis on every row of a folder of photographs"
     },
     {
+      "name": "the view follows what the folder holds",
+      "group": "view",
+      "value": "on by default, config key auto_view, switch app menu > View > View From Contents; Pane::apply_auto_view runs on every address change (Pane::load) and counts the listing: pictures > folders and > other files opens the picture view, else folders > other files the icon grid, else other files > folders the details list, else (equal or empty) the icon grid; state::view_for_contents holds the rule, the Trash keeps its view, a refresh (reload) never re-picks, and the four zoom memories are untouched",
+      "source": "asked for by the person: 'set the default view for each folder based on the configuration ... if there are more folders than files choose icons, more files (non image files) than folders choose details, more images than folders choose Pictures; the last selected zoom level for that view should be remembered'"
+    },
+    {
       "name": "a zoom memory for each of the four views",
       "group": "view",
       "value": "icons zoom[0], compact zoom[1], details zoom[2] on the 0-25 ladder, and the picture view's thumbnail height in thumb_px (50-400 px) - four independent values, written as they change by App::sync_zoom_config and restored by pane_from_config. The zoom keys, the -/+ buttons and Reset Zoom (Ctrl+0) act on the view on show only (Pane::view_zoom_by / view_zoom_reset), and choosing a list view leaves the picture view",
@@ -2414,6 +2420,12 @@
       "group": "icon view",
       "value": "proportional to the tile: 12.5% of the icon height (8 px at a 64 px icon, 32 px at 256 px), monospace (JetBrains Mono first in the stack), pitch 1.34 x px; writing rect inset 8% of the face's width and height; left justified; under 6 px the folder carries no label; a line wider than the writing rect elides rather than shrinking",
       "source": "this build: theme::FOLDER_FACE_RATIO / draw_folder_face; --selftest proves the size is 4x at a 4x tile, that the block fits the 64 px face, and that a 16 px tile gets no label"
+    },
+    {
+      "name": "location bar copy button",
+      "group": "controls",
+      "value": "a 24 x 22 px copy glyph at the right end of the location bar; the 28 px it needs is taken out of the breadcrumbs' room first, and a click copies the folder's path and leaves the bar in breadcrumbs",
+      "source": "this build: views::breadcrumb_ui (asked for by the person); the same ui.ctx().copy_text call the crumb menu's 'Copy Location' makes"
     },
     {
       "name": "folder contents count",

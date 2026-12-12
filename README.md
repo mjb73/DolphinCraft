@@ -35,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/mjb73/DolphinCraft/main/install.sh 
 
 `install.sh` needs no root: it unpacks the release into `~/.local/bin/dolphincraft`, writes
 `~/.local/share/applications/dolphincraft.desktop` with an absolute path, and refreshes the
-release. Set `PREFIX` to install elsewhere, or `DOLPHINCRAFT_VERSION=v0.1.9` to pin a
+release. Set `PREFIX` to install elsewhere, or `DOLPHINCRAFT_VERSION=v0.1.10` to pin a
 release.
 
 The tarballs are built on Debian 12 on purpose, so the binary asks for glibc 2.35 — Debian 12,
@@ -56,7 +56,7 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
   it keeps them.
 - **Tabs**, one per browsing session, in the window's own title row across the very
   top — the tab strip *is* the title bar, so there is one line where there used to be
-  two: the window's name and its release (`DolphinCraft 0.1.9`) sit at its left end,
+  two: the window's name and its release (`DolphinCraft 0.1.10`) sit at its left end,
   before the first tab; drag the bar to move the window, double-click its empty
   space to maximize, and the
   minimize/maximize/close buttons sit at its right end (the toolbar below it belongs
@@ -82,6 +82,13 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
   page itself carries the extension (*PCRAFT*, *VECTORCRAFT*, *BLEND*) in letters
   sized to the tile, so two documents made by two applications no longer wear the
   same blank page; a tile too small to read keeps the plain page.
+- **Copy the address in one click**: a small copy button sits at the right end of
+  the path bar, in the toolbar's bar and in each split view's own bar. One click
+  puts the folder's full path on the desktop's clipboard and says *Location
+  copied.* — the same thing the bar's right-click *Copy Location* does, without
+  opening the menu, and the bar stays in breadcrumbs rather than turning into a
+  field. The button's room is taken out of the bar before the breadcrumbs are
+  laid out, so the current folder is never drawn under it.
 - **Three view modes**: icons, details and compact (a column of names), each with
   its own zoom level and sort order. Compact sizes its columns from the longest
   name in the listing, so a name is not cut off at a fixed five-font-height cell —
@@ -95,6 +102,13 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
   change them, so the next session opens with each view at the size you left it.
   The zoom keys and the −/+ buttons act on the view on show, and *View → Reset
   Zoom* (Ctrl+0) resets only that one.
+- **The view follows what the folder holds** (`View From Contents`, on by default).
+  Opening an address counts what is in it: more folders than other files draws the
+  icon grid, more files than folders the details list, and a folder whose pictures
+  outnumber both opens the picture view. Equal counts and an empty folder keep the
+  icon grid. A view you pick by hand holds while you stay in that folder — a refresh
+  (F5) does not replace it — and the next address is chosen afresh. The four zoom
+  memories are untouched, so each view still comes up at the size you left it.
   The arrow keys walk the listing one row at a time, **Home** and **End** take
   the first and the last item, and **Page Down** / **Page Up** move one *page* —
   a screenful of whatever the view is showing, measured from the view itself, so
