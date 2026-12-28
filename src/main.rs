@@ -49,6 +49,7 @@ mod folderstat;
 mod fsutil;
 mod gallery;
 mod imagemeta;
+mod imagecrop;
 mod imagejoin;
 mod imageresize;
 mod imagerotate;
@@ -150,6 +151,12 @@ pub const ADDED_TOOLS: &[AddedTool] = &[
         what: ToolWhat::RotateCCW,
     },
     AddedTool {
+        label: "Crop Image",
+        tip: "Cut the marked pictures down to a frame drawn on the picture — its flat borders are found for you",
+        key: None,
+        what: ToolWhat::CropImage,
+    },
+    AddedTool {
         label: "Join Images (H)",
         tip: "Put the marked pictures side by side, left to right, each as tall as the tallest, in one new file here",
         key: None,
@@ -186,6 +193,7 @@ pub enum ToolWhat {
     BulkRename,
     Compress,
     ResizeImage,
+    CropImage,
     RotateCW,
     RotateCCW,
     JoinImagesH,
@@ -218,6 +226,23 @@ pub(crate) fn note_location(list: &mut Vec<PathBuf>, path: &Path, cap: usize) {
 pub struct Tab {
     pub panes: Vec<Pane>,
     pub active: usize,
+}
+
+/// Reload every pane — in any tab, either view — whose folder is one of `dirs`.
+/// A cut-paste empties the folder the items came from; that pane is not the one
+/// the paste happened in, so without this it kept the old listing (the moved
+/// item still listed) until Refresh or a tab switch that happened to redraw it.
+/// A copy leaves its source as it was, so only a cut passes paths here. Split
+/// out from `Request::Paste` so the rule can be checked headless.
+pub(crate) fn reload_panes_showing(tabs: &mut [Tab], dirs: &[std::path::PathBuf]) {
+    for tab in tabs.iter_mut() {
+        for pane in tab.panes.iter_mut() {
+            let dir = pane.current_dir();
+            if dirs.iter().any(|d| *d == dir) {
+                pane.reload();
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -448,6 +473,12 @@ pub struct NewMade {
 }
 
 impl NewKind {
+    /// Whether what this makes is a folder — which is what the name field needs
+    /// to know, because a folder has no extension to keep out of the typing.
+    pub fn is_dir(&self) -> bool {
+        matches!(self, NewKind::Folder)
+    }
+
     /// The name the thing is made with — and the name its editor opens on, all
     /// of it selected, so typing replaces it.
     pub fn default_name(self) -> String {
@@ -662,6 +693,12 @@ pub struct App {
     /// Added feature, asked for: *Convert to MP3…* — the marked audio files
     /// encoded as MP3 beside themselves.
     pub convert: Option<audioconvert::Convert>,
+    /// Added feature, asked for: *Crop Image* — the marked picture cut down to
+    /// the frame drawn on it, wrote beside itself.
+    pub crop: Option<imagecrop::Crop>,
+    /// `--crop <picture>`: open that window on the first frame, so it can be
+    /// photographed without a mouse.
+    pub pending_crop: Option<PathBuf>,
     /// `--resize <picture>`: open that window on the first frame, so it can be
     /// photographed without a mouse.
     pub pending_resize: Option<PathBuf>,
@@ -1167,6 +1204,8 @@ impl App {
             copy_chooser: None,
             pending_copy_chooser: None,
             resize: None,
+            crop: None,
+            pending_crop: None,
             convert: None,
             pending_resize: None,
             pending_convert: None,
@@ -3409,6 +3448,9 @@ inside={} focused={}",
                     self.reqs.push(Request::Resize(pictures));
                 }
             }
+            Some(ToolWhat::CropImage) => {
+                self.crop_pictures();
+            }
             Some(ToolWhat::RotateCW) => {
                 self.rotate_images(imagerotate::Turn::Clockwise);
             }
@@ -3422,6 +3464,22 @@ inside={} focused={}",
                 self.join_images(imagejoin::Direction::Vertical);
             }
             None => {}
+        }
+    }
+
+    /// The *Crop Image* row, from the side panel, the app menu and the folder's
+    /// menu alike: the marked pictures, handed to the crop window.
+    fn crop_pictures(&mut self) {
+        let pictures: Vec<PathBuf> = self
+            .pane()
+            .selected_paths()
+            .into_iter()
+            .filter(|p| !p.is_dir() && imagecrop::supported(p))
+            .collect();
+        if pictures.is_empty() {
+            self.toast("Mark the pictures to crop first.");
+        } else {
+            self.reqs.push(Request::CropImages(pictures));
         }
     }
 
@@ -3559,10 +3617,56 @@ inside={} focused={}",
                                 .color(theme::text_faint()),
                         );
                     }
+                    // What the button will answer with, one line at the bar's
+                    // right end. In a save dialog the field already says the
+                    // name, so the hint names the folder it goes into; in an
+                    // open dialog it names the file, or how many are marked.
+                    let mut hint: Option<String> = answer.as_ref().map(|paths| {
+                        if pick.mode == pick::Mode::Save {
+                            here.display().to_string()
+                        } else if paths.len() > 1 {
+                            format!("{} files", paths.len())
+                        } else {
+                            paths[0]
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| paths[0].display().to_string())
+                        }
+                    });
+                    // The field is sized against the buttons and the hint, so
+                    // the hint is measured first. It keeps to a third of the
+                    // bar and never so much that the field drops below its own
+                    // floor; a path too long for that is elided, not clipped.
+                    let avail = ui.available_width();
+                    let hint_font = egui::FontId::proportional(11.5);
+                    let hint_w = if let Some(words) = hint.as_ref() {
+                        let cap = (avail * 0.35)
+                            .min(avail - pick::PICK_BUTTONS_W - 16.0 - pick::PICK_FIELD_MIN);
+                        if cap < 24.0 {
+                            hint = None;
+                            0.0
+                        } else {
+                            let elided = theme::elide_name(ui, words, cap, hint_font.clone());
+                            let w = ui
+                                .fonts_mut(|f| {
+                                    f.layout_no_wrap(
+                                        elided.clone(),
+                                        hint_font.clone(),
+                                        theme::text_faint(),
+                                    )
+                                })
+                                .size()
+                                .x;
+                            hint = Some(elided);
+                            w
+                        }
+                    } else {
+                        0.0
+                    };
                     // The save dialog's name field. Typing in it is what makes
                     // the marking of a file stop rewriting the name.
                     if pick.mode == pick::Mode::Save && !pick.folder {
-                        let room = (ui.available_width() - 190.0).clamp(140.0, 380.0);
+                        let room = pick::name_field_width(avail, hint_w, hint.is_some());
                         let field = ui.add(
                             egui::TextEdit::singleline(&mut pick.name)
                                 .desired_width(room)
@@ -3600,21 +3704,7 @@ inside={} focused={}",
                         {
                             cancelled = true;
                         }
-                        // What the button will answer with. In a save dialog the
-                        // field already says the name, so the hint names the
-                        // folder it goes into; in an open dialog it names the
-                        // file, or how many are marked.
-                        if let Some(paths) = &answer {
-                            let words = if pick.mode == pick::Mode::Save {
-                                here.display().to_string()
-                            } else if paths.len() > 1 {
-                                format!("{} files", paths.len())
-                            } else {
-                                paths[0]
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| paths[0].display().to_string())
-                            };
+                        if let Some(words) = &hint {
                             ui.label(
                                 egui::RichText::new(words)
                                     .size(11.5)
@@ -4297,6 +4387,17 @@ inside={} focused={}",
                                 self.thumbs.forget(&path);
                                 self.thumbs.forget(&target);
                                 self.pane_mut().reload();
+                                // The click cycle belongs to the *item*, and the
+                                // item's path just changed: a cycle still keyed by
+                                // the old path would start again at the mark, so
+                                // the click that should have let go of the marking
+                                // opened the field a second time instead.
+                                if let Some((p, stage)) = self.pane().click_cycle.clone() {
+                                    if p == path {
+                                        self.pane_mut().click_cycle =
+                                            Some((target.clone(), stage));
+                                    }
+                                }
                                 if let Some(idx) =
                                     self.pane().entries.iter().position(|e| e.path == target)
                                 {
@@ -4545,6 +4646,19 @@ inside={} focused={}",
                         self.resize = Some(imageresize::Resize::new(paths));
                     }
                 }
+                Request::CropImages(paths) => {
+                    // Real paths, so the crop lands beside its source even when
+                    // the window was started with a short address.
+                    let paths: Vec<PathBuf> = paths
+                        .into_iter()
+                        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+                        .collect();
+                    if paths.is_empty() {
+                        self.toast("Mark the pictures to crop first.");
+                    } else {
+                        self.crop = Some(imagecrop::Crop::new(paths));
+                    }
+                }
                 Request::RotateImages(paths, turn) => {
                     // Real paths, so each copy lands beside its own source even
                     // when the window was started with a short address.
@@ -4705,16 +4819,16 @@ inside={} focused={}",
                     };
                     let mut problems = Vec::new();
                     let mut done = 0;
-                    for src in sources {
+                    for src in &sources {
                         // The same name a drop would take: the item's own, then
                         // `name 1`, `name 2`… so a paste never overwrites.
-                        let target = free_target(&dest, &src);
+                        let target = free_target(&dest, src);
                         let res = if cut {
-                            std::fs::rename(&src, &target).map_err(|e| e.to_string())
+                            std::fs::rename(src, &target).map_err(|e| e.to_string())
                         } else if src.is_dir() {
-                            copy_dir(&src, &target)
+                            copy_dir(src, &target)
                         } else {
-                            std::fs::copy(&src, &target)
+                            std::fs::copy(src, &target)
                                 .map(|_| ())
                                 .map_err(|e| e.to_string())
                         };
@@ -4725,6 +4839,16 @@ inside={} focused={}",
                     }
                     if cut {
                         self.clipboard.paths.clear();
+                        // The folder the cut items came from has lost them. If
+                        // any pane — in this tab, another tab, or the other view
+                        // — is still showing that folder, reload it now: it was
+                        // reloaded only when the tab was next drawn over, so
+                        // switching back showed the old listing until Refresh.
+                        let left: Vec<std::path::PathBuf> = sources
+                            .iter()
+                            .filter_map(|s| s.parent().map(|d| d.to_path_buf()))
+                            .collect();
+                        reload_panes_showing(&mut self.tabs, &left);
                     }
                     if problems.is_empty() {
                         self.toast(&format!(
@@ -4739,20 +4863,8 @@ inside={} focused={}",
                 }
                 Request::BeginRename(idx) => {
                     if let Some(entry) = self.pane().display_entries().get(idx).cloned() {
-                        let base = if entry.is_dir {
-                            entry.name.clone()
-                        } else {
-                            entry
-                                .path
-                                .file_stem()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_else(|| entry.name.clone())
-                        };
-                        self.pane_mut().rename = Some(state::RenameState {
-                            index: idx,
-                            text: base,
-                            focus: false,
-                        });
+                        self.pane_mut().rename =
+                            Some(state::RenameState::for_name(idx, &entry.name, entry.is_dir));
                     }
                 }
                 Request::ZoomChanged => {
@@ -4944,11 +5056,11 @@ inside={} focused={}",
         if let Some(idx) = self.pane().entries.iter().position(|e| e.path == target) {
             self.pane_mut().select_single(idx);
             self.pane_mut().scroll_to = Some(idx);
-            self.pane_mut().rename = Some(crate::state::RenameState {
-                index: idx,
-                text: name,
-                focus: false,
-            });
+            self.pane_mut().rename = Some(crate::state::RenameState::for_name(
+                idx,
+                &name,
+                kind.is_dir(),
+            ));
         }
         self.toast(&kind.done_message(empty));
     }
@@ -6074,16 +6186,8 @@ inside={} focused={}",
             "__rename__" => {
                 let idx = self.pane().cursor;
                 if let Some(entry) = self.pane().display_entries().get(idx).cloned() {
-                    let base = entry
-                        .path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| entry.name.clone());
-                    self.pane_mut().rename = Some(state::RenameState {
-                        index: idx,
-                        text: base,
-                        focus: false,
-                    });
+                    self.pane_mut().rename =
+                        Some(state::RenameState::for_name(idx, &entry.name, entry.is_dir));
                 }
             }
             "__quick__" => {
@@ -6426,6 +6530,17 @@ impl eframe::App for App {
                     self.pane_mut().apply_pending_select();
                 }
                 self.reqs.push(Request::Resize(vec![picture]));
+            }
+        }
+        // `--crop <picture>`: the same for the crop window.
+        if let Some(picture) = self.pending_crop.clone() {
+            if self.frames > 2 {
+                self.pending_crop = None;
+                if let Some(name) = picture.file_name() {
+                    self.pane_mut().pending_select = Some(name.to_string_lossy().to_string());
+                    self.pane_mut().apply_pending_select();
+                }
+                self.reqs.push(Request::CropImages(vec![picture]));
             }
         }
         // `--convert-mp3 <file>`: the same for the MP3 window.
@@ -7305,6 +7420,7 @@ fn main() -> eframe::Result<()> {
     let mut start_compress = false;
     let mut start_extract: Option<PathBuf> = None;
     let mut start_resize: Option<PathBuf> = None;
+    let mut start_crop: Option<PathBuf> = None;
     let mut start_convert: Option<PathBuf> = None;
     // Added feature capture: `--copy-chooser copy|move` opens the Copy To… /
     // Move To… window on the first frame.
@@ -7465,6 +7581,18 @@ fn main() -> eframe::Result<()> {
             // Added this round: open the resize window on this picture (the
             // folder it sits in is shown behind it), for photographs and for
             // anyone who wants it straight away.
+            "--crop" => {
+                if i + 1 < args.len() {
+                    let picture = PathBuf::from(&args[i + 1]);
+                    if start_dir.is_none() {
+                        if let Some(parent) = picture.parent() {
+                            start_dir = Some(parent.to_path_buf());
+                        }
+                    }
+                    start_crop = Some(picture);
+                    i += 1;
+                }
+            }
             "--resize" => {
                 if i + 1 < args.len() {
                     let picture = PathBuf::from(&args[i + 1]);
@@ -7732,6 +7860,7 @@ fn main() -> eframe::Result<()> {
             }
             app.pending_extract = start_extract.clone();
             app.pending_resize = start_resize.clone();
+            app.pending_crop = start_crop.clone();
             app.pending_convert = start_convert.clone();
             app.pending_copy_chooser = start_copy_chooser;
             Ok(Box::new(app))

@@ -4225,8 +4225,9 @@ decision is `views::next_click_stage(previous, path, marked)`:
   deleted file renumbers every row, and the fourth click on one file must never
   arrive as the second click on another.
 * **1 — mark.** `select_single`, nothing else.
-* **2 — rename.** The same `rename_editor` every view draws, opened with the whole
-  name selected.
+* **2 — rename.** The same `rename_editor` every view draws, opened with the
+  whole name in the box and the part before the extension picked out, so typing
+  over `alpha.txt` gives `beta.txt` rather than `beta`.
 * **3 — close the edit.** The field goes and *what was typed in it is kept*
   (`commit_rename` → `renamed_to` → `Request::Rename`), which is what a click away
   from a name means. The row stays marked.
@@ -4234,8 +4235,17 @@ decision is `views::next_click_stage(previous, path, marked)`:
   cycle is forgotten: the fifth click starts again at the mark.
 * **Not part of the cycle:** Shift and Ctrl clicks (they extend or toggle the mark),
   a double click (it opens — and it forgets the cycle, so the next plain click
-  starts again), the file dialog's rows (`ViewCtx::pick`), and the picture wall
-  (its captions are drawn, not edited).
+  starts again) and the file dialog's rows (`ViewCtx::pick`). `views::click_walks_cycle`
+  is that whole rule in one place, and it is `!pick && !double`: **all four views
+  walk the cycle, the picture wall included** (the person asked for the same four
+  steps there). The wall was left out for as long as it drew no name field; it
+  draws one now, and its double click still opens the viewer because the `double`
+  half of the rule skips that press.
+* **The cycle follows the item through a rename.** It is keyed by path, and a
+  rename changes the path, so `Request::Rename` moves the pane's `click_cycle`
+  entry to the new name: without that the fourth click compared a new path with
+  the old one, saw a *different* item, and opened the field again instead of
+  letting the marking go.
 * **A row already marked takes step 2 on its first click** — an item reached by the
   arrow keys is marked without any click, so the click that lands on it is a click
   on the name, exactly as it behaved before the cycle existed.
@@ -4258,6 +4268,51 @@ row, reading the status bar back with `tesseract`:
 
 A double click still opens: two clicks on `sub` in the icon view put the breadcrumb
 at `…/deselect-demo/sub`.
+
+## Renaming on the picture wall (the person's report)
+
+*"For dolphincraft when in pictures view, the rename feature does not work
+properly."* Two faults, and they read as one because either alone leaves a rename
+that appears to do nothing:
+
+* **The wall never drew the name field.** `rename_editor` was called by the details
+  row, the icon cell and the compact cell only, so F2 and the item menu's
+  *Rename…* still set `Pane::rename` while no view rendered it: the card kept its
+  caption and the file kept its name. `draw_gallery_card` now draws the same field
+  on the card's name line (or on the picture's bottom edge when *Names* is off,
+  because there is then no line outside the card to draw on) and commits through
+  the same `commit_rename` every other view uses, so the wall cannot drift from
+  them again.
+* **The field opened on the stem alone, so a renamed picture lost its extension.**
+  `Request::BeginRename` and F2 both handed the field `entry.file_stem()`; typing
+  `sunset` over `square.jpg` produced a file called `sunset` — a picture no
+  viewer would open again. `RenameState::for_name` now puts the **whole name** in
+  the box and records how much of it to pick out (`RenameState::select`, the span
+  before the extension via `state::stem_len`), which is what the original's F2
+  does: typing lands in front of `.jpg`. A folder, a dot file (`.bashrc`) and a
+  name with no dot all get the whole name picked out. `select` = 0 still means
+  "everything", which is what *Create New* uses.
+
+`--selftest` holds both: *"the picture wall draws the name field, as the other
+three views do"* runs a real egui frame on a folder of pictures with
+`Pane::rename` set and asserts the field's own `focus` flag went up (it is raised
+only inside `rename_editor`, so the check fails on the build that drew nothing),
+and *"the name field holds the whole name and picks out only the part before the
+extension"* is the truth table — `square.jpg` → 6 characters picked out,
+`archive.tar.gz` → 11, `.bashrc`/`README`/a folder → the whole name.
+
+The wall also walks the four-step click cycle the other views have (select →
+rename → commit → deselect): `views::click_walks_cycle` no longer excludes it, and
+a double click on a card still opens the viewer, because that press is the one
+the rule excludes.
+
+Driven live under `Xvfb :99` — F2 on the wall opened the field on the card's
+caption with `scan-tal` picked out of `scan-tall.png`, typing `sunset-tall` +
+Enter left `sunset-tall.png` on disk, right-click → *Rename…* did the same for
+`panorama.jpg`, and Escape left the old name alone. The four clicks were then
+walked on the wall with the pointer left on the card: mark, field, `fourstep` +
+click renamed it to `fourstep.jpg` with the card still marked, and the fourth
+click let the marking go with no field.
 
 ## The desktop's file manager: `org.freedesktop.FileManager1`
 
@@ -4699,3 +4754,127 @@ folder opened the same menu with Cut and Copy greyed; right-click below the rows
 3-file details list opened it with a file already marked, and the status bar still
 read *1 file selected (6 B)*. A left press outside the menu closes it and keeps the
 marking (Dolphin's behaviour); the next press on empty space lets the marking go.
+
+
+## This pass: Crop Image (asked for by the person)
+
+The person's words: *"I'd like another tool in the list that will help me crop
+images before I join them. This should be similar to the feature in the app
+image processor (rust)"*. The reference is `~/personal-files/rust-projects/image-processor-rs`,
+whose crop tab (`src/tab_crop.rs`) is a picture under a **frame dragged with the
+mouse** — a handle on each corner and edge, the inside to move, a ratio lock —
+with a read-out of what survives. This pass brings that shape into the
+DolphinCraft *Added tools* list, one picture at a time.
+
+### What the original has, before anything was written
+
+Nothing. The same probe that found no *Resize Image*, *Join* or *Rotate* row in
+`/usr/bin/dolphin` finds no *Crop* row either; the original hands picture work to
+other programs. Everything below is this build's own choice, shaped after the
+Image Processor tab.
+
+### The rules the crop keeps, and why
+
+| what | value | where it comes from |
+| --- | --- | --- |
+| fewest pictures | **1** — a crop acts on one picture; the row is greyed with the reason when none is marked | `imagecrop::Crop::new` |
+| the frame | in the picture's **own pixels, upright** (the Exif note is applied first, as the other picture tools do) | `imagecrop::read_upright`, `CropBox` |
+| grabbing it | a corner or an edge midpoint within **11 px**, the inside to **move**, nothing outside the frame | `imagecrop::grab_at`, `HANDLE_GRAB` |
+| the limits | the frame stays inside the picture and never comes out under **8 px** on either side | `imagecrop::clamp`, `MIN_SIDE` |
+| shape lock | **Free, Original, 1:1, 4:3, 3:2, 16:9**, or a **custom shape typed in** as `9:16`, `9/16` or a decimal like `0.5625` (width ÷ height, read on Enter or when the field is left, locked with *Lock*); held while dragging (from the frame's top-left) and the frame is refitted about its centre when the lock is chosen | `imagecrop::RATIOS`, `parse_ratio`, `Crop::ratio`, `lock_shape`, `refit_shape` |
+| flat-border trim | whole rows and columns at the edge that are all near-black (**max channel ≤ 24**) or all near-white (**min channel ≥ 231**) are dropped; the picture **opens on that box** when it has one, `Reset` returns to the whole picture, `Trim borders` re-detects | `imagecrop::detect_borders`, `FLAT_TOLERANCE` |
+| canvas | the picture fitted to a 528 px canvas, capped 400 px tall, the part outside the frame veiled, the frame stroked in the accent colour with eight handles | `panels::crop_dialog`, `imagecrop::fit_rect` / `frame_rect` |
+| copy name | `<stem>-cropped.<ext>` beside the source, stepping aside to `<stem>-cropped (1).<ext>` | `imagecrop::output_path`, reusing `imageresize::step_aside` |
+| formats | the picture's own: **PNG, JPEG, WebP, BMP, TIFF**, at the Resize Image JPEG quality (90) | `imageresize::write_picture` |
+| several marked | the arrows step between them, each keeps its own frame, *Crop* writes the one on show and moves to the next | `imagecrop::Crop::step`, `crop_current` |
+
+The flat-border rule is the one the request came out of. A joined picture came
+back with black bars above and below its middle band because the **source**
+`images (1).jpeg` carries 72 px of flat black at the top and bottom (its content
+is 415×595 inside a 415×739 file) — the H join scaled the other two to the tallest
+and drew that one at its own size, bars and all. The join was faithful; the file
+was letterboxed. This tool is the fix at the source: it opens that picture with
+the frame already at `0,72` of `415×595`, so the crop is one press.
+
+### Where it sits in the window
+
+| way in | row | acts on |
+| --- | --- | --- |
+| right-click, a picture marked | **Crop Image…** (below *Join Images (V)*, above *Convert to MP3*) | every picture in the selection, one at a time |
+| app menu | *Tools → Crop Image…*, greyed out with the reason in its tooltip when no picture is marked | the selection |
+| side panel | *Added tools → Crop Image* | the selection, with a toast when none is marked |
+
+The *Added tools* group's heading now counts **eleven** rows, read from
+`ADDED_TOOLS.len()`: Duplicates, Find in Files, Bulk Rename, Compress, Resize
+Image, Crop Image, Rotate Image (CW), Rotate Image (CCW), Join Images (H), Join
+Images (V), Convert to MP3.
+
+### What was verified
+
+* `cargo build --release` succeeds; no new warnings from `imagecrop.rs`.
+* `cargo test --release imagecrop`: 9 unit checks pass (border trim, clamp
+  floor, shape lock, the canvas mapping, grabbing a corner, dragging one edge,
+  reading a typed ratio, the custom lock taking over).
+* `--selftest`: **198 PASS, 0 FAIL**, the five crop ones reading
+
+      PASS  the crop window opens a letterboxed picture on its content box  (30 px bars top and bottom, frame 300×140)
+      PASS  a picture with no flat border keeps its whole frame, and Reset restores it
+      PASS  the crop is written beside the source as -cropped and is the frame's own size  (300×140, bars gone, second copy steps aside)
+      PASS  the crop refuses a frame that is the whole picture, and names a file it cannot crop  (whole-picture frame refused, notes.txt noted)
+      PASS  a shape typed as 9:16 locks the frame to it, and a bad one is refused  (79×140, shape 0.564)
+
+* The window photographed on the person's own letterboxed file, under
+  `Xvfb :99`: `--screenshot crop.png --crop <copy of images (1).jpeg>` shows the
+  Crop Image window reading `415 × 595 px · 0.25 MP · at 0, 72 of 415 × 739 ·
+  flat borders trimmed`, the frame clear of both 72 px bars.
+
+
+## This pass: a right-click marks the row it lands on (reported by the person)
+
+The person's words: *"dolphincraft - there is a bug with cut and paste. I have a
+tab Youtube open with one folder - I press cut, then jump to another tab in
+Music and look for paste and it is not active"*.
+
+The clipboard is one `state::Clipboard` on the `App` (`main.rs`), shared by every
+tab, and `views::background_menu` / the item menu enable *Paste* on
+`!clipboard.paths.is_empty()`. So the clipboard was simply never filled: the
+item menu's *Cut* and *Copy* push `Request::Cut` / `Request::Copy`, which read
+`Pane::selected_paths()` — the marking — and a **secondary click never marked
+the row** (`handle_row_interaction` only reacted to `resp.clicked()`, a primary
+press). Right-clicking an unmarked folder and choosing *Cut* therefore cut
+nothing (or, worse, cut a stale marking elsewhere in the same pane), and *Paste*
+stayed greyed in every tab.
+
+The fix is one rule in `views::Pane::handle_row_interaction`, before any click
+handling: `resp.secondary_clicked() && !self.sel.contains(&idx)` marks that row
+(`select_single`), closes a name editor open on another row and resets the
+click cycle. A row already in a marking keeps it, so a multi-selection's menu
+still acts on the whole marking. The background menu's rule is untouched: a
+right-click on empty space does not clear the marking.
+
+`--selftest`: **199 PASS, 0 FAIL**; the new check drives a real secondary press
+and release on the single folder row:
+
+    PASS  right-clicking an unmarked row marks it, so the item menu's Cut has something to cut  (right-click marked Youtube)
+
+(removing the rule makes that check fail with `right-click on the row left []
+marked`).
+
+### Follow-up: the folder left behind reloads too
+
+The person's next words: *"ok worked just that switching back to the original
+folder after paste still shows the old folder untile I press refresh"*.
+
+`Request::Paste` reloaded only `self.pane_mut()` — the pane it pasted into. The
+pane the items were cut *from* is normally in another tab, so its listing still
+showed the moved folder until Refresh. On a cut, the paste now hands the
+sources' parent folders to `main::reload_panes_showing(&mut self.tabs, &left)`,
+which reloads every pane on every tab (both views) whose `current_dir()` is one
+of those folders; panes on other folders are untouched, and a copy passes
+nothing because it leaves its source as it was.
+
+`--selftest`: **200 PASS, 0 FAIL**; the new check builds two tabs (Youtube,
+Music), renames the folder out of Youtube as the paste does, runs the helper and
+reads both listings back:
+
+    PASS  a cut-paste reloads the folder it took the item from, on whichever tab shows it  (source tab reloaded (0 items), destination tab untouched (2 items))

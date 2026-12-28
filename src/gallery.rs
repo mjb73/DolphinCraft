@@ -837,7 +837,7 @@ impl Pane {
                             }
                             let behind =
                                 if bg == Color32::TRANSPARENT { theme::view_bg() } else { bg };
-                            self.draw_gallery_card(ui, rect, &entry, behind, vctx);
+                            self.draw_gallery_card(ui, rect, disp, &entry, behind, vctx);
                             self.handle_row_interaction(ui, rect, &resp, disp, vctx);
                         }
                     });
@@ -862,6 +862,7 @@ impl Pane {
         &mut self,
         ui: &mut egui::Ui,
         card: Rect,
+        idx: usize,
         entry: &Entry,
         behind: Color32,
         vctx: &mut ViewCtx,
@@ -940,17 +941,41 @@ impl Pane {
         );
 
         let mut y = pic_rect.bottom() + 4.0;
+        // The wall is a view like the other three, so it draws the same name
+        // field: F2 and the item menu's *Rename…* set `Pane::rename`, and until
+        // this card rendered it a rename on the wall was a request nothing
+        // happened to — the person's report.
+        let max_w = (card.width() - 4.0).max(18.0);
+        let line = if self.gallery_names {
+            Pos2::new(card.center().x, y + CAPTION_STEP * 0.5)
+        } else {
+            // With the captions switched off there is no line to write on, so
+            // the field sits on the picture's own bottom edge instead of
+            // outside the card.
+            Pos2::new(card.center().x, pic_rect.bottom() - 14.0)
+        };
+        let field = Rect::from_center_size(line, Vec2::new(max_w, 20.0));
+        let mut draw_name = true;
+        if let Some(edit) = self.rename_editor(ui, field, caption_font(), idx) {
+            draw_name = false;
+            if edit.commit.is_some() {
+                self.commit_rename(idx, vctx);
+            } else if edit.cancel {
+                self.rename = None;
+            }
+        }
         if self.gallery_names {
-            let max_w = (card.width() - 4.0).max(18.0);
             let font = caption_font();
-            let name = elide(ui, &entry.name, max_w, font.clone());
-            ui.painter().text(
-                Pos2::new(card.center().x, y + 7.0),
-                Align2::CENTER_CENTER,
-                name,
-                font,
-                theme::text(),
-            );
+            if draw_name {
+                let name = elide(ui, &entry.name, max_w, font.clone());
+                ui.painter().text(
+                    Pos2::new(card.center().x, y + 7.0),
+                    Align2::CENTER_CENTER,
+                    name,
+                    font,
+                    theme::text(),
+                );
+            }
             y += CAPTION_STEP;
         }
         if self.gallery_dims {

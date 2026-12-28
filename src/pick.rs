@@ -279,6 +279,24 @@ pub fn save_target(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
     Some(dir.join(typed))
 }
 
+/// The two buttons at the bar's right end (`Cancel` 88 px, `Save` 96 px) plus
+/// the 8 px gap the row leaves between them and whatever comes next.
+pub const PICK_BUTTONS_W: f32 = 96.0 + 88.0 + 8.0;
+
+/// The narrowest the name field may get before the buttons keep their room.
+pub const PICK_FIELD_MIN: f32 = 140.0;
+
+/// How wide the save dialog's name field is: every pixel left of the two
+/// buttons and the answer hint. Sized to a fixed cap (it was 380 px), a long
+/// file name scrolled inside a short box while a wide window sat empty beside
+/// it — the field is the one thing in that bar a person types into, so it takes
+/// the room the buttons do not need. The hint counts its own 8 px gap on each
+/// side when it is there at all.
+pub fn name_field_width(avail: f32, hint_w: f32, has_hint: bool) -> f32 {
+    let cluster = PICK_BUTTONS_W + hint_w + if has_hint { 16.0 } else { 0.0 };
+    (avail - cluster).max(PICK_FIELD_MIN)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

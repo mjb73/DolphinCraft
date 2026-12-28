@@ -11,6 +11,7 @@ use crate::fsutil;
 use crate::theme;
 use crate::findtext;
 use crate::audioconvert;
+use crate::imagecrop;
 use crate::imagejoin;
 use crate::imageresize;
 use crate::imagerotate;
@@ -733,6 +734,21 @@ pub fn run() -> i32 {
             if next_click_stage(None, file, true) != CLICK_RENAME {
                 return Err("a click on the marked item did not ask for the name".into());
             }
+            // All four views walk it, the picture wall included (the person asked
+            // for the same steps there once the wall drew the name field), and
+            // the two things that take a click out of it are the file dialog's
+            // rows and the second press of a double click.
+            use crate::state::Pane as PaneForCycle;
+            let click_walks_cycle = PaneForCycle::click_walks_cycle;
+            if !click_walks_cycle(false, false) {
+                return Err("a plain click no longer walks the cycle".into());
+            }
+            if click_walks_cycle(true, false) {
+                return Err("the file dialog's rows walked the cycle".into());
+            }
+            if click_walks_cycle(false, true) {
+                return Err("the second press of a double click walked the cycle".into());
+            }
             Ok("mark, rename, close, let go; then round again".into())
         })(),
     );
@@ -1254,6 +1270,128 @@ pub fn run() -> i32 {
                 "the wall went 200 → {:.0} px, both ladders untouched",
                 pane.thumb_px
             ))
+        })(),
+    );
+
+    // ---- renaming on the picture wall ------------------------------------
+    // The wall drew the caption and nothing else, so F2 and the item menu's
+    // *Rename…* set a name field no view ever rendered: the person's report was
+    // "in pictures view the rename feature does not work properly". The field's
+    // own `focus` flag is only ever raised inside the editor, which makes it the
+    // proof that the wall drew one — a check on the state alone would pass on the
+    // broken build.
+    r.check(
+        "the picture wall draws the name field, as the other three views do",
+        (|| -> Result<String, String> {
+            use crate::search::ThumbCache;
+            use crate::state::{Clipboard, Pane, RenameState, Request};
+            let root = base.join("wallrename");
+            for n in ["alpha.png", "beta.png"] {
+                write(&root.join(n), b"picture bytes")?;
+            }
+            let mut pane = Pane::new(78, root);
+            if !pane.pictures {
+                return Err("the wall did not open on a folder of pictures".into());
+            }
+            let idx = *pane
+                .shown_indices()
+                .first()
+                .ok_or("the wall showed no pictures")?;
+            let name = pane
+                .display_entries()
+                .get(idx)
+                .map(|e| e.name.clone())
+                .ok_or("the picture had no name")?;
+            pane.rename = Some(RenameState::for_name(idx, &name, false));
+            let ctx = egui::Context::default();
+            let screen =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+            let mut focused = false;
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.0),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let mut thumbs = ThumbCache::new();
+                            let clip = Clipboard::new();
+                            let mut reqs: Vec<Request> = Vec::new();
+                            let mut folderinfo = crate::folderstat::FolderInfo::new();
+                            let mut vctx = crate::views::ViewCtx {
+                                thumbs: &mut thumbs,
+                                folderinfo: &mut folderinfo,
+                                folder_info: true,
+                                clipboard: &clip,
+                                reqs: &mut reqs,
+                                split: false,
+                                active: true,
+                                show_location_bar: false,
+                                other_dir: None,
+                                new_docs: Vec::new(),
+                                pick: false,
+                            };
+                            pane.ui(ui, &mut vctx);
+                            focused = ctx.memory(|m| m.focused()).is_some();
+                        });
+                });
+            }
+            let took = pane.rename.as_ref().map(|r| r.focus).unwrap_or(false);
+            if !took {
+                return Err("the wall never drew the name field".into());
+            }
+            if !focused {
+                return Err("the field drew but never took the keyboard".into());
+            }
+            Ok(format!("the wall opened the field on {name} and took the keyboard"))
+        })(),
+    );
+    r.check(
+        "the name field holds the whole name and picks out only the part before the extension",
+        (|| {
+            use crate::state::{stem_len, RenameState};
+            // Typing over a picture must keep its `.png`: the field holds
+            // `square.jpg` with `square` picked out, so the typed word lands in
+            // front of the extension. Renaming used to hand the field the stem
+            // alone, so a renamed picture came out with no extension at all.
+            let field = RenameState::for_name(3, "square.jpg", false);
+            if field.text != "square.jpg" || field.select != 6 {
+                return Err(format!(
+                    "a picture's field held {:?} with {} picked out",
+                    field.text, field.select
+                ));
+            }
+            let typed = format!(
+                "{}{}",
+                "sunset",
+                &field.text[field.select..]
+            );
+            if typed != "sunset.jpg" {
+                return Err(format!("typing over the picked span gave {typed}"));
+            }
+            // A folder has no extension to keep, and neither has a dot file or a
+            // name without a dot: the whole name is what typing replaces.
+            for (name, is_dir, want) in [
+                ("Photos", true, 0usize),
+                (".bashrc", false, 0),
+                ("README", false, 0),
+                ("my.picture.final.png", false, 16),
+            ] {
+                let field = RenameState::for_name(0, name, is_dir);
+                if field.text != name || field.select != want {
+                    return Err(format!(
+                        "{name} opened on {:?} with {} picked out, wanted {want}",
+                        field.text, field.select
+                    ));
+                }
+            }
+            if stem_len("square.jpg") != 6 || stem_len("archive.tar.gz") != 11 {
+                return Err("the span before the extension was measured wrongly".into());
+            }
+            Ok("square.jpg keeps its .jpg; folders and dot files replace whole names".into())
         })(),
     );
 
@@ -7772,6 +7910,159 @@ me@host:/data /home/me/data fuse.sshfs rw 0 0
             Ok("notes.txt refused, nothing written".to_string())
         })(),
     );
+    // ---- the Crop Image row: a frame on the picture, one file beside it -------
+    let crop_root = base.join("crop");
+    let bars = crop_root.join("letterboxed.png");
+    {
+        // A 300×200 picture with 30 px of flat black above and below it: the
+        // shape of the screenshot the crop tool was asked for.
+        let _ = fs::create_dir_all(&crop_root);
+        let mut img = image::RgbaImage::from_pixel(300, 200, image::Rgba([0, 0, 0, 255]));
+        for y in 30..170 {
+            for x in 0..300 {
+                img.put_pixel(x, y, image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255]));
+            }
+        }
+        let _ = img.save(&bars);
+    }
+    r.check(
+        "the crop window opens a letterboxed picture on its content box",
+        (|| {
+            let img = image::open(&bars).map_err(|e| e.to_string())?.to_rgba8();
+            let found = imagecrop::detect_borders(&img)
+                .ok_or("the flat bars were not found on a picture that has 30 px of them")?;
+            if (found.x, found.y, found.w, found.h) != (0, 30, 300, 140) {
+                return Err(format!(
+                    "the frame is at {},{} of {}×{}, not 0,30 of 300×140",
+                    found.x, found.y, found.w, found.h
+                ));
+            }
+            let mut d = imagecrop::Crop::new(vec![bars.clone()]);
+            d.ensure_texture(&egui::Context::default());
+            let f = d.item().map(|i| i.frame).ok_or("no picture in the window")?;
+            if !d.item().map(|i| i.trimmed).unwrap_or(false) {
+                return Err("the window did not settle the frame on the content box".into());
+            }
+            if (f.x, f.y, f.w, f.h) != (0, 30, 300, 140) {
+                return Err(format!("the window's frame is {},{} of {}×{}", f.x, f.y, f.w, f.h));
+            }
+            Ok("30 px bars top and bottom, frame 300×140".to_string())
+        })(),
+    );
+    r.check(
+        "a picture with no flat border keeps its whole frame, and Reset restores it",
+        (|| {
+            let plain = crop_root.join("plain.png");
+            make_picture(&plain, 160, 120);
+            let img = image::open(&plain).map_err(|e| e.to_string())?.to_rgba8();
+            if imagecrop::detect_borders(&img).is_some() {
+                return Err("a plain picture was reported as having flat borders".into());
+            }
+            let mut d = imagecrop::Crop::new(vec![plain.clone()]);
+            d.ensure_texture(&egui::Context::default());
+            let f = d.item().map(|i| i.frame).ok_or("no picture in the window")?;
+            if (f.x, f.y, f.w, f.h) != (0, 0, 160, 120) {
+                return Err(format!("the frame is {},{} of {}×{}", f.x, f.y, f.w, f.h));
+            }
+            if let Some(item) = d.item_mut() {
+                item.frame = imagecrop::CropBox { x: 10, y: 10, w: 40, h: 30 };
+            }
+            d.reset_frame();
+            let f = d.item().map(|i| i.frame).ok_or("no picture in the window")?;
+            if (f.x, f.y, f.w, f.h) != (0, 0, 160, 120) {
+                return Err("Reset did not put the frame back on the whole picture".into());
+            }
+            Ok("plain 160×120, frame unchanged, Reset whole".to_string())
+        })(),
+    );
+    r.check(
+        "the crop is written beside the source as -cropped and is the frame's own size",
+        (|| {
+            let mut d = imagecrop::Crop::new(vec![bars.clone()]);
+            d.ensure_texture(&egui::Context::default());
+            let out = d.crop_current()?;
+            if out != crop_root.join("letterboxed-cropped.png") {
+                return Err(format!("the crop was written to {}", out.display()));
+            }
+            let made = image::open(&out).map_err(|e| format!("the cropped picture does not open: {e}"))?;
+            if (made.width(), made.height()) != (300, 140) {
+                return Err(format!("the cropped picture is {}×{}", made.width(), made.height()));
+            }
+            // The bars are gone: the top row is the picture, not black.
+            let px = made.to_rgba8();
+            let top = px.get_pixel(150, 0);
+            if top[2] != 128 {
+                return Err(format!("the top row is {:?}, not picture", top.0));
+            }
+            let second = d.crop_current()?;
+            if second != crop_root.join("letterboxed-cropped (1).png") {
+                return Err(format!("a second crop was named {}", second.display()));
+            }
+            Ok("300×140, bars gone, second copy steps aside".to_string())
+        })(),
+    );
+    r.check(
+        "the crop refuses a frame that is the whole picture, and names a file it cannot crop",
+        (|| {
+            let mut d = imagecrop::Crop::new(vec![bars.clone()]);
+            d.ensure_texture(&egui::Context::default());
+            d.reset_frame();
+            let err = d.crop_current().err().ok_or("a whole-picture frame was cropped")?;
+            if !err.contains("whole picture") {
+                return Err(format!("the refusal reads {:?}", err));
+            }
+            let text = crop_root.join("notes.txt");
+            fs::write(&text, b"not a picture").map_err(|e| e.to_string())?;
+            let d = imagecrop::Crop::new(vec![text.clone()]);
+            let item = d.item().ok_or("no item for the text file")?;
+            if item.size.is_some() {
+                return Err("a text file was taken for a picture".into());
+            }
+            if !item.note.clone().unwrap_or_default().contains("TXT") {
+                return Err(format!("the note reads {:?}", item.note));
+            }
+            Ok("whole-picture frame refused, notes.txt noted".to_string())
+        })(),
+    );
+    r.check(
+        "a shape typed as 9:16 locks the frame to it, and a bad one is refused",
+        (|| {
+            if imagecrop::parse_ratio("9:16") != Some(9.0 / 16.0) {
+                return Err("9:16 was not read as nine sixteenths".into());
+            }
+            if imagecrop::parse_ratio("16:9") != Some(16.0 / 9.0) {
+                return Err("16:9 was not read as sixteen ninths".into());
+            }
+            for bad in ["", "9:", ":16", "0:16", "9:0", "wide"] {
+                if imagecrop::parse_ratio(bad).is_some() {
+                    return Err(format!("{bad:?} was taken for a shape"));
+                }
+            }
+            let mut d = imagecrop::Crop::new(vec![bars.clone()]);
+            d.ensure_texture(&egui::Context::default());
+            d.custom_text = "9:16".to_string();
+            if d.ratio() != imagecrop::Ratio::Free {
+                return Err("a typed shape was locked before it was asked to be".into());
+            }
+            d.custom_active = true;
+            if d.ratio() != imagecrop::Ratio::Fixed(9.0 / 16.0) {
+                return Err("the custom shape did not become the lock".into());
+            }
+            let size = d.item().and_then(|i| i.size).ok_or("no picture in the window")?;
+            let frame = d.item().map(|i| i.frame).ok_or("no frame")?;
+            let own = size.0 as f64 / size.1.max(1) as f64;
+            let locked = imagecrop::refit_shape(frame, size, d.ratio(), own);
+            let shape = locked.shape();
+            if (shape - 9.0 / 16.0).abs() > 0.02 {
+                return Err(format!("the frame came out {}×{} — shape {shape:.3}", locked.w, locked.h));
+            }
+            if locked.x + locked.w > size.0 || locked.y + locked.h > size.1 {
+                return Err("the locked frame left the picture".into());
+            }
+            d.custom_active = false;
+            Ok(format!("{}×{}, shape {shape:.3}", locked.w, locked.h))
+        })(),
+    );
     // ---- the MP3 row: m4a in, playable mp3 beside it -------------------------
     r.check(
         "the MP3 row takes audio files and names its copy after the source",
@@ -8419,6 +8710,29 @@ me@host:/data /home/me/data fuse.sshfs rw 0 0
             Ok(joined.display().to_string())
         })(),
     );
+    r.check(
+        "the save dialog's name field takes the room the buttons and the hint leave",
+        (|| {
+            // A 1200 px bar with a 160 px hint leaves the field ~816 px, not a
+            // 380 px box with a dead gap beside it.
+            let wide = crate::pick::name_field_width(1200.0, 160.0, true);
+            let want = 1200.0 - crate::pick::PICK_BUTTONS_W - 160.0 - 16.0;
+            if (wide - want).abs() > 0.01 || wide < 700.0 {
+                return Err(format!("a wide bar gives the field {wide} px, wanted {want}"));
+            }
+            // No hint: the field takes the hint's gaps too.
+            let bare = crate::pick::name_field_width(1200.0, 0.0, false);
+            if bare <= wide || (bare - 1200.0 + crate::pick::PICK_BUTTONS_W).abs() > 0.01 {
+                return Err(format!("with no hint the field is {bare} px"));
+            }
+            // A narrow bar stops at the field's floor; it never goes negative.
+            let tight = crate::pick::name_field_width(300.0, 120.0, true);
+            if tight != crate::pick::PICK_FIELD_MIN {
+                return Err(format!("a narrow bar gives the field {tight} px"));
+            }
+            Ok(format!("{wide:.0} px in a 1200 px bar, floor {} at 300", crate::pick::PICK_FIELD_MIN))
+        })(),
+    );
 
     // ---- the icon view's folder captions ---------------------------------
     r.check(
@@ -8665,6 +8979,166 @@ me@host:/data /home/me/data fuse.sshfs rw 0 0
         })(),
     );
 
+    // The person's report: *"I have a tab Youtube open with one folder - I press
+    // cut, then jump to another tab in Music and look for paste and it is not
+    // active"*. The folder was never marked, because a right-click did not mark
+    // the row it opened the menu on: the row menu's Cut then took an empty
+    // selection, filled nothing, and Paste stayed greyed in every tab. The menu
+    // now marks the row under the pointer first (a row already in a marking
+    // keeps it), so Cut has the folder to cut.
+    r.check(
+        "right-clicking an unmarked row marks it, so the item menu's Cut has something to cut",
+        (|| -> Result<String, String> {
+            use crate::search::ThumbCache;
+            use crate::state::{Clipboard, Pane, Request, ViewMode};
+            let root = base.join("rightclickmark");
+            std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+            let folder = root.join("Youtube");
+            std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+            let mut pane = Pane::new(51, root.clone());
+            pane.auto_view = false;
+            pane.view = ViewMode::Details;
+            pane.load(root.clone());
+            if !pane.sel.is_empty() {
+                return Err("the folder started with something marked".into());
+            }
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 500.0));
+            let mut rect: Option<egui::Rect> = None;
+            for frame in 0..5 {
+                let mut events: Vec<egui::Event> = Vec::new();
+                if let Some(r) = rect {
+                    let p = r.center();
+                    if frame == 2 {
+                        events.push(egui::Event::PointerMoved(p));
+                        events.push(egui::Event::PointerButton {
+                            pos: p,
+                            button: egui::PointerButton::Secondary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::default(),
+                        });
+                    } else if frame == 3 {
+                        events.push(egui::Event::PointerButton {
+                            pos: p,
+                            button: egui::PointerButton::Secondary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::default(),
+                        });
+                    }
+                }
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(frame as f64 / 60.0),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let mut thumbs = ThumbCache::new();
+                            let clip = Clipboard::new();
+                            let mut reqs: Vec<Request> = Vec::new();
+                            let mut folderinfo = crate::folderstat::FolderInfo::new();
+                            let mut vctx = crate::views::ViewCtx {
+                                thumbs: &mut thumbs,
+                                folderinfo: &mut folderinfo,
+                                folder_info: false,
+                                clipboard: &clip,
+                                reqs: &mut reqs,
+                                split: false,
+                                active: true,
+                                show_location_bar: false,
+                                other_dir: None,
+                                new_docs: Vec::new(),
+                                pick: false,
+                            };
+                            pane.ui(ui, &mut vctx);
+                            if let Some((idx, r)) = pane.row_hits.first().copied() {
+                                if idx == 0 {
+                                    rect = Some(r);
+                                }
+                            }
+                        });
+                });
+            }
+            let got = pane.selected_paths();
+            if got != vec![folder.clone()] {
+                return Err(format!(
+                    "right-click on the row left {:?} marked, not the Youtube folder",
+                    got
+                ));
+            }
+            Ok(format!(
+                "right-click marked {}{}",
+                got[0].file_name().unwrap_or_default().to_string_lossy(),
+                if pane.sel.is_empty() { " (nothing)" } else { "" }
+            ))
+        })(),
+    );
+
+    // The person's follow-up: *"switching back to the original folder after
+    // paste still shows the old folder untile I press refresh"*. A cut-paste
+    // reloaded only the pane it was pasted into; the pane the folder was cut
+    // from (another tab, or the other view) kept its stale listing. The rule is
+    // now `main::reload_panes_showing`: every pane on any tab showing a folder
+    // that lost items through the cut is reloaded, and panes on other folders
+    // are left alone.
+    r.check(
+        "a cut-paste reloads the folder it took the item from, on whichever tab shows it",
+        (|| -> Result<String, String> {
+            use crate::state::Pane;
+            let root = base.join("cutreload");
+            let youtube = root.join("Youtube");
+            let music = root.join("Music");
+            std::fs::create_dir_all(&youtube).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&music).map_err(|e| e.to_string())?;
+            write(&youtube.join("Clips"), b"x")?;
+            write(&music.join("song.mp3"), b"x")?;
+            let mut yt = Pane::new(61, youtube.clone());
+            let mut mu = Pane::new(62, music.clone());
+            yt.load(youtube.clone());
+            mu.load(music.clone());
+            if yt.display_entries().len() != 1 || mu.display_entries().len() != 1 {
+                return Err("the two folders did not start with one item each".into());
+            }
+            // What the paste does: the folder moves out of Youtube into Music.
+            std::fs::rename(youtube.join("Clips"), music.join("Clips"))
+                .map_err(|e| e.to_string())?;
+            mu.reload(); // the pane the paste happened in is reloaded by the paste itself
+            let mut tabs = vec![
+                crate::Tab { panes: vec![yt], active: 0 },
+                crate::Tab { panes: vec![mu], active: 0 },
+            ];
+            crate::reload_panes_showing(&mut tabs, &[youtube.clone()]);
+            let yt_names: Vec<String> = tabs[0].panes[0]
+                .display_entries()
+                .iter()
+                .map(|e| e.name.clone())
+                .collect();
+            if !yt_names.is_empty() {
+                return Err(format!(
+                    "the source tab still lists {:?} after the cut-paste",
+                    yt_names
+                ));
+            }
+            let mu_names: Vec<String> = tabs[1].panes[0]
+                .display_entries()
+                .iter()
+                .map(|e| e.name.clone())
+                .collect();
+            if mu_names.len() != 2 {
+                return Err(format!(
+                    "the destination tab lists {:?}, not the two items",
+                    mu_names
+                ));
+            }
+            Ok(format!(
+                "source tab reloaded (0 items), destination tab untouched ({} items)",
+                mu_names.len()
+            ))
+        })(),
+    );
 
     let _ = fs::remove_dir_all(&base);
     if r.failures == 0 {

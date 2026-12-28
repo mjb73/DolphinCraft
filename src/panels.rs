@@ -271,6 +271,33 @@ impl App {
                 self.reqs.push(Request::Resize(pictures));
             }
         }
+        // Added this round, as asked: *Crop Image* — the marked pictures cut
+        // down to a frame drawn on each of them. One picture is the fewest it
+        // takes, so the row is greyed out with the reason when none is marked.
+        {
+            let pictures: Vec<PathBuf> = self
+                .pane()
+                .selected_paths()
+                .into_iter()
+                .filter(|p| !p.is_dir() && crate::imagecrop::supported(p))
+                .collect();
+            let has = !pictures.is_empty();
+            let mut open_now = false;
+            ui.add_enabled_ui(has, |ui| {
+                let resp = crate::menu_row(ui, "Crop Image…", "");
+                if !has {
+                    resp.clone()
+                        .on_hover_text("Mark the pictures to crop first.");
+                }
+                if resp.clicked() {
+                    open_now = true;
+                    ui.close();
+                }
+            });
+            if open_now {
+                self.reqs.push(Request::CropImages(pictures));
+            }
+        }
         // Added this round, as asked: *Rotate Image (CW)* and *Rotate Image
         // (CCW)* — the marked pictures turned a quarter turn, each into a new
         // file beside itself. A turn has nothing to ask about, so the row is
@@ -1297,6 +1324,7 @@ impl App {
         self.extract_dialog(ctx);
         self.copy_dialog(ctx);
         self.resize_dialog(ctx);
+        self.crop_dialog(ctx);
         self.convert_dialog(ctx);
         self.shortcut_dialog(ctx);
         self.about_dialog(ctx);
@@ -2436,6 +2464,403 @@ impl App {
             return;
         }
         self.resize = Some(d);
+    }
+
+    /// Added feature, asked for: *Crop Image*.
+    ///
+    /// The picture under a frame that can be dragged with the mouse — a handle
+    /// on each corner and each edge, the inside for a move — with a shape lock
+    /// and a read-out of what survives. A picture with flat borders opens on its
+    /// content (the letterboxed screenshot this was asked for), and `Reset`
+    /// puts the frame back on the whole picture. The marked pictures are one at
+    /// a time: the arrows step between them, each keeping its own frame, and a
+    /// crop writes `<stem>-cropped.<ext>` beside its source.
+    fn crop_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.crop.take() else {
+            return;
+        };
+        let mut win_open = true;
+        let mut close_now = false;
+        let mut crop_now = false;
+        let mut trim_now = false;
+        let mut reset_now = false;
+        let mut step: Option<bool> = None;
+        let mut pick_ratio: Option<usize> = None;
+        let mut custom_pick = false;
+        let mut custom_now: Option<f64> = None;
+        let total = d.items.len();
+        let count = d.ready_count();
+        let title = if total > 1 { "Crop Images" } else { "Crop Image" };
+
+        let tex = d.ensure_texture(ctx);
+        let item_name = d.item().map(|i| i.name()).unwrap_or_default();
+        let item_size = d.item().and_then(|i| i.size);
+        let item_frame = d.item().map(|i| i.frame);
+        let item_trimmed = d.item().map(|i| i.trimmed).unwrap_or(false);
+        let item_note = d.item().and_then(|i| i.note.clone());
+        let ratio_idx = d.ratio_idx;
+        let custom_active = d.custom_active;
+        let item_custom_active = custom_active && d.custom_ratio().is_some();
+        let ratio_now = d.ratio();
+        let index = d.current;
+
+        window_style(title)
+            .open(&mut win_open)
+            .show(ctx, |ui| {
+                ui.set_min_width(560.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(theme::elide(ui, &item_name, 380.0, FontId::proportional(12.5)))
+                            .size(12.5)
+                            .color(theme::text()),
+                    )
+                    .on_hover_text(item_name.clone());
+                    if count > 1 {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("›").clicked() {
+                                step = Some(true);
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("{} of {}", index + 1, total))
+                                    .size(10.5)
+                                    .color(theme::text_faint()),
+                            );
+                            if ui.small_button("‹").clicked() {
+                                step = Some(false);
+                            }
+                        });
+                    }
+                });
+
+                // ---- the picture under the frame -----------------------------
+                ui.add_space(8.0);
+                let Some(size) = item_size else {
+                    ui.label(
+                        egui::RichText::new(item_note.clone().unwrap_or_else(|| "This picture cannot be cropped here.".into()))
+                            .size(11.0)
+                            .color(theme::c(224, 122, 95)),
+                    );
+                    return;
+                };
+                let (sw, sh) = (size.0.max(1) as f32, size.1.max(1) as f32);
+                let want_w = 528.0_f32;
+                let want_h = (want_w * sh / sw).clamp(220.0, 400.0);
+                let (canvas, _) = ui.allocate_exact_size(egui::vec2(want_w, want_h), Sense::hover());
+                ui.painter().rect_filled(canvas, 0.0, theme::view_bg());
+                let disp = crate::imagecrop::fit_rect(canvas, size);
+                if let Some(tex) = &tex {
+                    ui.painter().image(
+                        tex.id(),
+                        disp,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                let mut frame = item_frame.unwrap_or_else(|| crate::imagecrop::CropBox::full(size));
+                let frame_on_screen = crate::imagecrop::frame_rect(disp, size, frame);
+                // Everything outside the frame is veiled, so what survives is
+                // what reads as the picture.
+                let veil = Color32::from_black_alpha(120);
+                let p = ui.painter().clone();
+                p.rect_filled(
+                    egui::Rect::from_min_max(disp.min, egui::pos2(disp.max.x, frame_on_screen.min.y)),
+                    0.0,
+                    veil,
+                );
+                p.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(disp.min.x, frame_on_screen.max.y), disp.max),
+                    0.0,
+                    veil,
+                );
+                p.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(disp.min.x, frame_on_screen.min.y),
+                        egui::pos2(frame_on_screen.min.x, frame_on_screen.max.y),
+                    ),
+                    0.0,
+                    veil,
+                );
+                p.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(frame_on_screen.max.x, frame_on_screen.min.y),
+                        egui::pos2(disp.max.x, frame_on_screen.max.y),
+                    ),
+                    0.0,
+                    veil,
+                );
+                p.rect_stroke(
+                    frame_on_screen,
+                    0.0,
+                    Stroke::new(1.5, theme::accent()),
+                    egui::StrokeKind::Inside,
+                );
+                // Four corner handles and four edge handles.
+                let hs = 4.0_f32;
+                for c in [
+                    frame_on_screen.left_top(),
+                    frame_on_screen.right_top(),
+                    frame_on_screen.left_bottom(),
+                    frame_on_screen.right_bottom(),
+                    egui::pos2(frame_on_screen.center().x, frame_on_screen.min.y),
+                    egui::pos2(frame_on_screen.center().x, frame_on_screen.max.y),
+                    egui::pos2(frame_on_screen.min.x, frame_on_screen.center().y),
+                    egui::pos2(frame_on_screen.max.x, frame_on_screen.center().y),
+                ] {
+                    p.rect_filled(
+                        egui::Rect::from_center_size(c, egui::vec2(hs * 2.0, hs * 2.0)),
+                        1.0,
+                        theme::accent(),
+                    );
+                }
+                let resp = ui.interact(
+                    canvas,
+                    Id::new("crop_canvas"),
+                    Sense::click_and_drag(),
+                );
+                // Which part of the frame was grabbed is decided from the
+                // **press origin**, not from wherever the pointer is when egui
+                // finally calls it a drag. `drag_started` only fires once the
+                // pointer has travelled past egui's threshold, so on a fast
+                // press-and-flick the pointer is already well clear of the 11 px
+                // handle — `grab_at` then answers `None`, the drag is dropped,
+                // and the handle only works when the press happens to be slow.
+                // The origin is fixed by the press, and taking it on the
+                // button-down frame settles it before any movement at all.
+                let pressing = resp.is_pointer_button_down_on();
+                if pressing && d.drag.is_none() {
+                    let origin = ui
+                        .input(|i| i.pointer.press_origin())
+                        .or_else(|| resp.interact_pointer_pos());
+                    d.drag = origin.and_then(|pos| crate::imagecrop::grab_at(frame_on_screen, pos));
+                }
+                if resp.dragged() {
+                    if let Some(grab) = d.drag {
+                        let scale = crate::imagecrop::scale_of(disp, size);
+                        frame = crate::imagecrop::drag_frame(frame, size, grab, resp.drag_delta(), scale, ratio_now);
+                        if let Some(item) = d.item_mut() {
+                            item.frame = frame;
+                            item.trimmed = false;
+                            item.shown = true;
+                        }
+                    }
+                }
+                // The button coming up anywhere ends the drag — not only the
+                // `drag_stopped` of this canvas, which is not seen if the
+                // release lands outside the window or the press never became a
+                // drag at all.
+                if resp.drag_stopped() || (d.drag.is_some() && !pressing) {
+                    d.drag = None;
+                }
+                if resp.hovered() {
+                    let cursor = ui
+                        .input(|i| i.pointer.hover_pos())
+                        .and_then(|pos| crate::imagecrop::grab_at(frame_on_screen, pos))
+                        .map(|g| match g {
+                            crate::imagecrop::Grab::Move => egui::CursorIcon::Grabbing,
+                            crate::imagecrop::Grab::NorthWest | crate::imagecrop::Grab::SouthEast => {
+                                egui::CursorIcon::ResizeNwSe
+                            }
+                            crate::imagecrop::Grab::NorthEast | crate::imagecrop::Grab::SouthWest => {
+                                egui::CursorIcon::ResizeNeSw
+                            }
+                            crate::imagecrop::Grab::North | crate::imagecrop::Grab::South => {
+                                egui::CursorIcon::ResizeVertical
+                            }
+                            crate::imagecrop::Grab::East | crate::imagecrop::Grab::West => {
+                                egui::CursorIcon::ResizeHorizontal
+                            }
+                        })
+                        .unwrap_or(egui::CursorIcon::Default);
+                    ctx.set_cursor_icon(cursor);
+                }
+
+                // ---- what survives -------------------------------------------
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} × {} px  ·  {:.2} MP  ·  at {}, {} of {} × {}",
+                            frame.w,
+                            frame.h,
+                            frame.megapixels(),
+                            frame.x,
+                            frame.y,
+                            size.0,
+                            size.1
+                        ))
+                        .size(10.5)
+                        .color(theme::text_dim())
+                        .monospace(),
+                    );
+                    if item_trimmed {
+                        ui.label(
+                            egui::RichText::new("· flat borders trimmed")
+                                .size(10.5)
+                                .color(theme::text_faint()),
+                        )
+                        .on_hover_text("The frame was put on the content box this picture's flat borders leave. Reset puts it back on the whole picture.");
+                    }
+                });
+
+                // ---- shape lock and the two frame buttons ---------------------
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Shape").size(11.5).color(theme::text_dim()));
+                    for (i, (label, _)) in crate::imagecrop::RATIOS.iter().enumerate() {
+                        if ui
+                            .selectable_label(!item_custom_active && ratio_idx == i, *label)
+                            .on_hover_text(if *label == "Free" {
+                                "Any shape: the frame follows the pointer"
+                            } else {
+                                "The frame keeps this shape while it is dragged"
+                            })
+                            .clicked()
+                        {
+                            pick_ratio = Some(i);
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Reset").on_hover_text("Put the frame back on the whole picture").clicked() {
+                            reset_now = true;
+                        }
+                        if ui.small_button("Trim borders").on_hover_text("Put the frame on the content box the flat borders leave").clicked() {
+                            trim_now = true;
+                        }
+                    });
+                });
+                // A shape of your own: `9:16`, `9/16`, or a decimal. It is read
+                // when Enter is pressed or the field is left, so a half-typed
+                // `9:1` never reshapes the frame on its way to `9:16`.
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Custom shape").size(11.5).color(theme::text_dim()));
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut d.custom_text)
+                            .hint_text("9:16")
+                            .desired_width(64.0)
+                            .font(FontId::proportional(12.0)),
+                    );
+                    if edit.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Some(r) = crate::imagecrop::parse_ratio(&d.custom_text) {
+                            custom_now = Some(r);
+                        } else if !d.custom_text.trim().is_empty() {
+                            d.error = Some(format!(
+                                "\"{}\" is not a shape — type width:height, for example 9:16.",
+                                d.custom_text.trim()
+                            ));
+                        }
+                    }
+                    match crate::imagecrop::parse_ratio(&d.custom_text) {
+                        Some(r) if custom_active => {
+                            ui.label(
+                                egui::RichText::new(format!("locked to {:.3}", r))
+                                    .size(10.5)
+                                    .color(theme::accent()),
+                            );
+                        }
+                        Some(_) => {
+                            if ui
+                                .small_button("Lock")
+                                .on_hover_text("Keep the frame in this shape while it is dragged")
+                                .clicked()
+                            {
+                                custom_pick = true;
+                            }
+                        }
+                        None => {
+                            ui.label(
+                                egui::RichText::new("width:height — 9:16, 3:2, 2.39:1")
+                                    .size(10.5)
+                                    .color(theme::text_faint()),
+                            );
+                        }
+                    }
+                });
+
+                if let Some(err) = d.error.clone() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(err).size(11.0).color(theme::c(224, 122, 95)));
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let label = if count > 1 { "Crop and next" } else { "Crop" };
+                    if ui.button(label).on_hover_text("Write the cropped picture beside its source").clicked() {
+                        crop_now = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close_now = true;
+                    }
+                    if count > 1 {
+                        ui.label(
+                            egui::RichText::new("Each marked picture is cropped with the frame drawn on it.")
+                                .size(10.5)
+                                .color(theme::text_faint()),
+                        );
+                    }
+                });
+            });
+
+        if custom_pick {
+            if let Some(r) = d.custom_ratio() {
+                custom_now = Some(r);
+            }
+        }
+        if let Some(r) = custom_now {
+            d.custom_active = true;
+            d.error = None;
+            if let (Some(size), Some(item)) = (d.item().and_then(|i| i.size), d.item()) {
+                let own = size.0 as f64 / size.1.max(1) as f64;
+                let frame = item.frame;
+                if let Some(item) = d.item_mut() {
+                    item.frame = crate::imagecrop::refit_shape(frame, size, crate::imagecrop::Ratio::Fixed(r), own);
+                }
+            }
+        }
+        if let Some(i) = pick_ratio {
+            d.ratio_idx = i;
+            d.custom_active = false;
+            // The frame takes the shape just chosen where it stands.
+            if let (Some(size), Some(item)) = (d.item().and_then(|i| i.size), d.item()) {
+                let own = size.0 as f64 / size.1.max(1) as f64;
+                let frame = item.frame;
+                let lock = d.ratio();
+                if let Some(item) = d.item_mut() {
+                    item.frame = crate::imagecrop::refit_shape(frame, size, lock, own);
+                }
+            }
+        }
+        if trim_now {
+            d.trim_now();
+        }
+        if reset_now {
+            d.reset_frame();
+        }
+        if let Some(forward) = step {
+            d.step(forward);
+        }
+        if crop_now {
+            match d.crop_current() {
+                Ok(out) => {
+                    let name = out
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.pane_mut().reload();
+                    self.pane_mut().pending_select = Some(name.clone());
+                    self.pane_mut().apply_pending_select();
+                    self.toast(&format!("Cropped picture written to {name}."));
+                    d.error = None;
+                    if d.ready_count() <= 1 && total <= 1 {
+                        close_now = true;
+                    }
+                }
+                Err(why) => d.error = Some(why),
+            }
+        }
+        if win_open && !close_now {
+            self.crop = Some(d);
+        }
     }
 
     /// Added feature, asked for: *Convert to MP3…*.

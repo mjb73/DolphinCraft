@@ -367,7 +367,40 @@ pub struct RenameState {
     pub index: usize,
     pub text: String,
     pub focus: bool,
+    /// How many characters of `text` the field picks out when it opens. Zero
+    /// means all of them.
+    ///
+    /// The original opens the field on the whole name and picks out the part
+    /// before the extension, so typing over a picture keeps its `.png`. Handing
+    /// the field a stemless name instead (the old way) renamed `square.jpg` to
+    /// whatever was typed with no extension at all, which no longer opens as a
+    /// picture.
+    pub select: usize,
 }
+
+impl RenameState {
+    /// The field for an item that already has a name: the whole name in the box,
+    /// the part before the extension picked out.
+    pub fn for_name(index: usize, name: &str, is_dir: bool) -> Self {
+        RenameState {
+            index,
+            text: name.to_string(),
+            focus: false,
+            select: if is_dir { 0 } else { stem_len(name) },
+        }
+    }
+}
+
+/// Characters before a file's extension — the span the original's F2 picks out.
+/// A dot file (`.bashrc`) and a name with no dot have no extension to keep, so
+/// the whole name is the span.
+pub fn stem_len(name: &str) -> usize {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name[..dot].chars().count(),
+        _ => 0,
+    }
+}
+
 
 /// Added feature, asked for: an item being carried onto a folder in the same
 /// view. A press that passes `dragout::far_enough` starts it; letting go over a
@@ -456,6 +489,9 @@ pub enum Request {
     /// one new picture beside the first, in the order the rows are shown, either
     /// side by side (H) or one above the other (V).
     JoinImages(Vec<PathBuf>, crate::imagejoin::Direction),
+    /// Added feature, asked for: *Crop Image* — cut these pictures down to a
+    /// frame drawn on each of them, a new file beside each source.
+    CropImages(Vec<PathBuf>),
     /// Added feature, asked for: *Rotate Image (CW)* / *Rotate Image (CCW)* —
     /// turn each of these pictures a quarter turn and write a copy beside it,
     /// the direction being the second half of the request.

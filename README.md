@@ -5,6 +5,8 @@ It rebuilds the everyday experience of the KDE file manager Dolphin — places
 sidebar, tabs, breadcrumb path bar, icon and detail views, zoom, sorting,
 drag and drop, the information panel — and adds a few tools of its own.
 
+**Repo:** [github.com/mjb73/DolphinCraft](https://github.com/mjb73/DolphinCraft) (public)
+
 ## Download
 
 Prebuilt binaries are on the [releases page](https://github.com/mjb73/DolphinCraft/releases),
@@ -173,6 +175,12 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
   are in — pictures only, every level down — so a library sorted into year or
   month folders reads as one wall; untick it to come back to this folder alone. Marking, Ctrl+A, Shift+click and the arrow keys follow the pictures
   on screen, so a hidden document can never be caught up in a selection.
+  **Renaming works on the wall too**, and by the same four clicks the other views
+  use — click to mark, click again for the name field, click to keep the name,
+  click to let go — or F2, or right-click → *Rename…*. The field opens on the
+  card's own caption with the part before the extension picked out, so typing a
+  new name into `square.jpg` gives `sunset.jpg` and never a file with no
+  extension at all.
 - **Picture viewer and slideshow**: open a picture and page through the folder,
   zoom, and read the generation prompt, negative prompt, steps, sampler, CFG
   scale, seed, size, model and denoising strength straight out of the file
@@ -250,6 +258,21 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
     WebP, BMP and TIFF are written; JPEG gets a quality slider. It works from the
     right-click menu, from *Tools → Resize Image…*, and from the side panel's
     *Added tools* group.
+  - **Crop Image…** — mark one picture (or a selection) and pick *Crop Image…*
+    from the right-click menu, *Tools →*, or the side panel's *Added tools*
+    group. The window puts the picture under a **crop frame** you drag with the
+    mouse: a handle on each corner and each edge, and the inside to move it.
+    **Shape** locks the frame to Free, Original, 1:1, 4:3, 3:2 or 16:9 while you
+    drag, and **Custom shape** takes a ratio you type — `9:16`, `3:2`, `2.39:1`,
+    or a decimal like `0.5625` — locked with *Lock* or by pressing Enter. A picture with **flat borders** — a screenshot with black bars, a
+    video still with a pillarbox — **opens with the frame already on its
+    content**, and *Trim borders* / *Reset* put it back on that box or on the
+    whole picture. The line under the picture says how big the crop is in pixels
+    and megapixels and where the frame sits. *Crop* writes the result beside the
+    source as `name-cropped.jpg` (stepping aside to `name-cropped (1).jpg`), in
+    the picture's own format, with the phone-photo rotation applied first. Mark
+    several pictures and the arrows step between them, each keeping its own
+    frame, *Crop* moving on to the next.
   - **Rotate Image (CW)** and **Rotate Image (CCW)** — mark one picture, or a
     whole selection, and pick either row (right click, *Tools →*, or the side
     panel's *Added tools* group) to turn them a **quarter turn**, clockwise or
@@ -316,6 +339,13 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
     other view already holding them, a folder that cannot be written, a move out of
     a folder that cannot be written — and neither ever overwrites: a name already
     taken steps aside to `name (1)`.
+- **Cut, Copy and Paste** (`Ctrl+X` / `Ctrl+C` / `Ctrl+V`, or the rows in the
+  right-click menu): right-clicking a row that is not marked marks it first, as
+  Explorer and Dolphin do, so the menu acts on the row under the pointer; the
+  clipboard is shared by every tab, so a folder cut in one tab can be pasted in
+  any other, and a cut paste clears it. The folder a cut took its items from is
+  reloaded at once on whichever tab shows it, so switching back never shows the
+  moved item in its old place.
 - **Open With**, the way the original does it: right-click a file and the first
   row opens it in the program your desktop already prefers, *Open With ▸* lists
   the other programs that claim that kind of file, and **Other Application…**
@@ -496,6 +526,8 @@ Options:
 --extract <archive>       open the unpack window on that archive at once
 --resize <picture>        open the Resize Image window on that picture at once
                           (used to photograph it)
+--crop <picture>          open the Crop Image window on that picture at once
+                          (used to photograph it)
 --convert-mp3 <file>      open the Convert to MP3 window on that audio file at
                           once (used to photograph it)
 --drag-out <file>...       hand those files to another program as a drag, for
@@ -559,6 +591,7 @@ marked as estimated, and the reason is written next to it.
 | `src/theme.rs` | colours, icons drawn in code, fonts |
 | `src/panels.rs` | sidebar, information panel, menus, Quick Look, Bulk Rename, duplicates |
 | `src/imageresize.rs` | the Resize Image window's engine: megapixels in, same shape out |
+| `src/imagecrop.rs` | the Crop Image window: the frame on the picture, flat-border trimming, the crop itself |
 | `src/imagejoin.rs` | the Join Images engine: marked pictures side by side or stacked, one new file |
 | `src/imagerotate.rs` | the Rotate Image engine: marked pictures a quarter turn either way, one new file each |
 | `src/dragout.rs` | the drag out of the window: XDND spoken to the X server directly |
@@ -566,3 +599,11 @@ marked as estimated, and the reason is written next to it.
 | `src/fsutil.rs` | file operations, sizes, dates, thumbnails, trash |
 | `src/config.rs` | reading and writing the settings file |
 | `src/selftest.rs` | the app's own checks (`--selftest`) |
+
+## Backup
+
+**Last backup:** 2026-12-28 12:28 (hourly) · 2026-12-12 14:15 (GitHub)
+
+- Mirrored off-machine hourly by Backup Sync to `mjb_server@oldmacmini:/home/mjb_server/backups/craft-anything/dolphin/app/` — Rust `target/`, `node_modules/`, `.git`, caches and logs excluded, so the copy is the source alone
+- Source tree `~/Documents/Craft Anything/dolphin/app`
+- Code is also in the GitHub repo `mjb73/DolphinCraft`, last pushed 2026-12-12 14:15

@@ -1459,7 +1459,7 @@ impl Pane {
     /// the room the name has (280 px, egui's default, ends halfway across a
     /// details row). Its rect is centred by the caller, which is what keeps it
     /// on the row's text line instead of against the row's top edge.
-    fn rename_editor(
+    pub(crate) fn rename_editor(
         &mut self,
         ui: &mut egui::Ui,
         rect: Rect,
@@ -1470,6 +1470,15 @@ impl Pane {
         if rename.index != idx {
             return None;
         }
+        // The whole name sits in the box; the part before the extension is what
+        // is picked out, so typing over a picture keeps its `.png`. A field made
+        // by Create New selects all of it (`select` = 0).
+        let total = rename.text.chars().count();
+        let pick = if rename.select == 0 {
+            total
+        } else {
+            rename.select.min(total)
+        };
         let mut child = ui.new_child(
             UiBuilder::new()
                 .max_rect(rect)
@@ -1485,8 +1494,7 @@ impl Pane {
         );
         if !rename.focus {
             response.request_focus();
-            let len = rename.text.chars().count();
-            theme::select_all_text(&child.ctx(), response.id, len);
+            theme::select_all_text(&child.ctx(), response.id, pick);
             rename.focus = true;
         }
         let enter = child.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2272,7 +2280,7 @@ impl Pane {
     /// fourth as it lets the marking go — a click that is not *in* the field still
     /// means "that is the name". An empty name asks for nothing, and an unchanged
     /// one asks for nothing either.
-    fn commit_rename(&mut self, idx: usize, vctx: &mut ViewCtx) {
+    pub(crate) fn commit_rename(&mut self, idx: usize, vctx: &mut ViewCtx) {
         let Some(edit) = self.rename.take() else {
             return;
         };
@@ -2285,6 +2293,20 @@ impl Pane {
                 vctx.reqs.push(Request::Rename(entry.path.clone(), text));
             }
         }
+    }
+
+    /// Whether a plain click on an item walks the four-step cycle, or is a plain
+    /// mark. Two things take a click out of it: the file dialog's rows (`pick`),
+    /// which are an answer and not a file manager, and the second press of a double
+    /// click, which opens the item.
+    ///
+    /// The picture wall walks the cycle exactly as the details, icon and compact
+    /// views do — the person asked for the same four steps there. It used to be left
+    /// out because the wall drew no name field; it draws one now, and the reason a
+    /// second click could not be spent on it (a double click opening the viewer) is
+    /// answered by the `double` half of this rule, which runs on the wall too.
+    pub(crate) fn click_walks_cycle(pick: bool, double: bool) -> bool {
+        !pick && !double
     }
 
     pub(crate) fn handle_row_interaction(
@@ -2300,6 +2322,23 @@ impl Pane {
         // The mark as it stood before this press: a click that lands on the one
         // item already marked is a second click on it, not a new selection.
         let marked_already = self.sel.len() == 1 && self.sel.contains(&idx);
+        // Right-clicking a row that is not marked marks it, as Explorer and
+        // Dolphin do: the item menu that opens (Cut, Copy, Rename, …) then acts
+        // on the row under the pointer. Without this the menu's Cut/Copy took
+        // `selected_paths()` from a stale (or empty) marking — right-clicking a
+        // folder and choosing Cut cut nothing at all, and Paste was greyed in
+        // every other tab because the clipboard was never filled. A row that is
+        // already part of a marking keeps it, so a multi-selection's menu still
+        // acts on the whole marking.
+        if resp.secondary_clicked() && !self.sel.contains(&idx) {
+            if let Some(r) = &self.rename {
+                if r.index != idx {
+                    self.rename = None;
+                }
+            }
+            self.click_cycle = None;
+            self.select_single(idx);
+        }
         let entry = self.display_entries().get(idx).cloned();
         if resp.clicked() {
             // A press on any other row ends an open name editor: leaving it on
@@ -2317,10 +2356,13 @@ impl Pane {
             } else if mods.ctrl || mods.command {
                 self.click_cycle = None;
                 self.toggle_select(idx);
-            } else if vctx.pick || self.pictures || resp.double_clicked() {
-                // Not part of the cycle: the file dialog's rows only mark, the
-                // picture wall draws no name field, and the second press of a
-                // double click opens the item rather than walking the cycle.
+            } else if !Self::click_walks_cycle(vctx.pick, resp.double_clicked()) {
+                // Not part of the cycle: the file dialog's rows only mark, and
+                // the second press of a double click opens the item rather than
+                // walking the cycle. The picture wall walks it like the other
+                // three views (the person asked for the same four steps there);
+                // a double click on a card still opens the viewer, because that
+                // is decided by `click_walks_cycle` in the same breath.
                 self.click_cycle = None;
                 self.select_single(idx);
             } else {
@@ -2349,11 +2391,11 @@ impl Pane {
                     CLICK_RENAME => {
                         self.select_single(idx);
                         if let Some(entry) = entry {
-                            self.rename = Some(crate::state::RenameState {
-                                index: idx,
-                                text: entry.name.clone(),
-                                focus: false,
-                            });
+                            self.rename = Some(crate::state::RenameState::for_name(
+                                idx,
+                                &entry.name,
+                                entry.is_dir,
+                            ));
                         }
                     }
                     CLICK_CLOSE_RENAME => {
@@ -2617,6 +2659,27 @@ impl Pane {
                             .clicked()
                         {
                             vctx.reqs.push(Request::Resize(pictures));
+                            ui.close();
+                        }
+                    }
+                }
+                // Added this round, as asked: *Crop Image* — the marked
+                // picture under a framed canvas, cut down and written beside
+                // itself. It appears while a picture is marked, the same rule
+                // *Resize Image…* keeps.
+                {
+                    let pictures: Vec<std::path::PathBuf> = selected_paths
+                        .iter()
+                        .filter(|p| !p.is_dir() && crate::imagecrop::supported(p))
+                        .cloned()
+                        .collect();
+                    if !pictures.is_empty() {
+                        if ui
+                            .button("Crop Image…")
+                            .on_hover_text("Cut the picture down to a frame drawn on it, into a new file")
+                            .clicked()
+                        {
+                            vctx.reqs.push(Request::CropImages(pictures));
                             ui.close();
                         }
                     }

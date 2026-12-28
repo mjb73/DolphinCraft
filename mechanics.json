@@ -1003,6 +1003,18 @@
       "source": "the person's image browser (image-browser-styled), static/css/browser.css .images { gap: 12px }"
     },
     {
+      "name": "name field picks out the part before the extension",
+      "group": "inline rename",
+      "value": "whole name in the box, characters before the last dot picked out; whole name for folders, dot files and names without a dot",
+      "source": "the original's F2 (renameInline): typing keeps the extension. This build handed the field file_stem() alone until the person reported the rename in pictures view, so a renamed picture came out with no extension — state::RenameState::for_name / state::stem_len"
+    },
+    {
+      "name": "the picture wall draws the inline name field",
+      "group": "inline rename",
+      "value": "on the card's caption line (on the picture's bottom edge when Names is off), opened by the four-step click, F2 or Rename…",
+      "source": "this build: gallery::draw_gallery_card → views::Pane::rename_editor. F2 and the item menu's Rename… set Pane::rename and no view rendered it, so the rename did nothing in pictures view"
+    },
+    {
       "name": "picture wall padding inside a card",
       "group": "picture wall",
       "value": 0,
@@ -2486,6 +2498,42 @@
       "group": "icon view",
       "value": "recursive bytes, files and sub-folders; links not followed; unreadable entries add nothing; kept for the session and rescanned when the folder's mtime (ns) moves",
       "source": "this build: folderstat::scan / FolderInfo; --selftest proves the invalidation with a file added mid-run"
+    },
+    {
+      "name": "the four-step click cycle in the picture wall",
+      "group": "inline rename",
+      "value": "mark, rename, commit, deselect — the same steps as the details, icon and compact views",
+      "source": "views::click_walks_cycle = !pick && !double; a double click on a card opens the viewer. Request::Rename moves the cycle to the new path so the fourth click lets go rather than reopening the field"
+    },
+    {
+      "name": "crop frame",
+      "group": "imagecrop",
+      "value": "the picture under a frame dragged with the mouse: eight handles (a corner and an edge midpoint each side) within 11 px and the inside to move; the frame stays inside the picture and never under 8 px on either side; the shape lock (Free, Original, 1:1, 4:3, 3:2, 16:9, or a custom ratio typed as 9:16 / 9/16 / a decimal) holds shape while dragging and refits the frame about its centre when chosen",
+      "source": "asked for by the person: 'another tool in the list that will help me crop images before I join them, similar to the feature in the app image processor (rust)'; imagecrop::grab_at / drag_frame / lock_shape / refit_shape"
+    },
+    {
+      "name": "crop flat-border trim",
+      "group": "imagecrop",
+      "value": "whole rows and columns at the picture's edge that are all near-black (max channel <= 24) or all near-white (min channel >= 231) are dropped; a picture that has them opens with the frame already on its content, Reset puts it back on the whole picture, Trim borders re-detects",
+      "source": "asked for by the person (a letterboxed screenshot joined with black bars above and below); imagecrop::detect_borders / FLAT_TOLERANCE / MIN_SIDE"
+    },
+    {
+      "name": "cropped copy name",
+      "group": "imagecrop",
+      "value": "<stem>-cropped.<ext> beside the source, stepping aside to \"<stem>-cropped (1).<ext>\"; the picture's own format (PNG, JPEG, WebP, BMP, TIFF) at the Resize Image JPEG quality (90); Exif orientation applied before the crop so the frame is in the picture's upright pixels",
+      "source": "added: imagecrop::output_path / crop_file, reusing imageresize::step_aside and imageresize::write_picture"
+    },
+    {
+      "name": "right-clicking an unmarked row marks it",
+      "group": "item menu",
+      "value": "a secondary click on a row that is not in the marking selects that row alone (the name editor on another row closes, the click cycle resets); a row already part of a marking keeps it, so the menu's Cut/Copy act on the whole marking",
+      "source": "reported by the person (cut a folder, switch tabs, Paste greyed): the item menu's Cut/Copy read selected_paths() from an empty marking because a right-click never marked the row. views::Pane::handle_row_interaction, guarded by `resp.secondary_clicked() && !self.sel.contains(&idx)`; --selftest proves it with a real secondary click"
+    },
+    {
+      "name": "a cut-paste reloads the folder it took the items from",
+      "group": "item menu",
+      "value": "after a cut is pasted, every pane on every tab (both views) whose folder is one of the sources' parents reloads; panes on other folders keep their listing and selection; a copy reloads nothing",
+      "source": "reported by the person (switching back to the original folder showed the moved item until Refresh): Request::Paste reloaded only the pane it pasted into. main::reload_panes_showing(&mut self.tabs, &left); --selftest checks the source tab empties and the destination tab is untouched"
     }
   ]
 }
