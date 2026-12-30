@@ -54,7 +54,11 @@ pub const GRID_PAD: f32 = 16.0;
 /// Viewer zoom limits and steps.
 pub const ZOOM_MIN: f32 = 0.1;
 pub const ZOOM_MAX: f32 = 20.0;
-pub const ZOOM_BUTTON_STEP: f32 = 1.25;
+/// One click of the + or − button (or key) moves the real on-screen scale by
+/// one percentage point of the picture's own pixels — 100 % to 101 %, not a
+/// 25 % leap — so any value can be reached by clicking. The wheel still makes
+/// the bigger leaps.
+pub const ZOOM_POINT_STEP: f32 = 0.01;
 pub const ZOOM_WHEEL_IN: f32 = 1.1;
 pub const ZOOM_WHEEL_OUT: f32 = 0.9;
 
@@ -127,6 +131,27 @@ pub fn fitted_size(src: [usize; 2], zoom: f32, pane: Vec2) -> Vec2 {
     }
     let fit = (pane.x / src[0] as f32).min(pane.y / src[1] as f32);
     Vec2::new(src[0] as f32, src[1] as f32) * fit * zoom.max(0.01)
+}
+
+/// The percentage the viewer's bar shows: the size the picture is actually
+/// drawn at as a percentage of its own pixels. A fitted 4000 px picture in a
+/// 1000 px window reads 25 %, and a 2x upscale of the same picture in the same
+/// window reads 12.5 % — two windows lined up showing the same content at the
+/// same size cannot both read 100 %. Fit counts as its own real scale, so the
+/// read-out follows the window as it is resized.
+///
+/// The pane is in egui points, not screen pixels: on a display set to 200 %
+/// (`pixels_per_point` = 2) one point is two device pixels, so a picture drawn
+/// one point per source pixel fills twice its own pixels on screen. `ppp`
+/// converts the drawn size to real device pixels, so 100 % means one picture
+/// pixel per screen pixel — the image at its own size, no zoom.
+pub fn shown_percent(src: [usize; 2], pane: Vec2, zoom: f32, fit: bool, ppp: f32) -> u32 {
+    if src[0] == 0 || src[1] == 0 || pane.x <= 0.0 || pane.y <= 0.0 {
+        return (zoom * 100.0).round() as u32;
+    }
+    let f = (pane.x / src[0] as f32).min(pane.y / src[1] as f32) * ppp.max(0.01);
+    let scale = if fit { f } else { f * zoom.max(0.01) };
+    (scale * 100.0).round().max(1.0) as u32
 }
 
 /// One frame's wheel events in the units `state::wheel_zoom_steps` counts (120
@@ -1634,7 +1659,77 @@ impl Slide {
     }
 }
 
+/// Added feature (the person's request): the picture viewer opens as a window
+/// of its own — a real top-level window the window manager can move to another
+/// monitor and tile beside another — and several pictures can be open at once,
+/// each in its own window, so two of them can be lined up side by side by hand.
+pub const VIEWER_MIN_W: f32 = 420.0;
+pub const VIEWER_MIN_H: f32 = 300.0;
+/// How far each further window is stepped down and right from the one before,
+/// so a second window does not land exactly on top of the first.
+pub const VIEWER_CASCADE: f32 = 30.0;
+/// The viewer's top bar: one row of controls at VIEWER_TOP_H, and below
+/// VIEWER_TOP_WRAP_W of window width the controls move onto a second line
+/// instead of overlapping the file name.
+pub const VIEWER_TOP_H: f32 = 46.0;
+pub const VIEWER_TOP_WRAP_W: f32 = 760.0;
+
+/// How tall the top bar is for a window of this width: two rows of controls
+/// when it is too narrow for one.
+pub fn viewer_top_height(width: f32) -> f32 {
+    if width < VIEWER_TOP_WRAP_W {
+        VIEWER_TOP_H * 2.0
+    } else {
+        VIEWER_TOP_H
+    }
+}
+
+/// Where a newly opened viewer window first appears: a comfortable floating
+/// size centred on the main window, each further window stepped down and right
+/// so a second one lands beside the first rather than exactly on top of it.
+pub fn default_viewer_rect(screen: Rect, slot: usize) -> Rect {
+    let min_w = VIEWER_MIN_W.min(screen.width());
+    let min_h = VIEWER_MIN_H.min(screen.height());
+    let w = (screen.width() * 0.78).clamp(min_w, 1200.0).min(screen.width());
+    let h = (screen.height() * 0.80).clamp(min_h, 900.0).min(screen.height());
+    let step = (slot % 6) as f32 * VIEWER_CASCADE;
+    let pos = Pos2::new(
+        screen.center().x - w * 0.5 + step,
+        screen.center().y - h * 0.5 + step,
+    );
+    clamp_viewer_rect(Rect::from_min_size(pos, Vec2::new(w, h)), screen)
+}
+
+/// Keep a viewer window's remembered place on screen and no smaller than its
+/// minimum, so a window reopened there is always reachable.
+pub fn clamp_viewer_rect(rect: Rect, screen: Rect) -> Rect {
+    let min_w = VIEWER_MIN_W.min(screen.width());
+    let min_h = VIEWER_MIN_H.min(screen.height());
+    let w = rect.width().clamp(min_w, screen.width());
+    let h = rect.height().clamp(min_h, screen.height());
+    let min_x = screen.left() - w + 80.0;
+    let max_x = screen.right() - 80.0;
+    let min_y = screen.top();
+    let max_y = screen.bottom() - 60.0;
+    let x = rect.left().clamp(min_x, max_x.max(min_x));
+    let y = rect.top().clamp(min_y, max_y.max(min_y));
+    Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h))
+}
+
 pub struct Viewer {
+    /// Unique id of this window, for its egui Area and its resize handles.
+    pub id: u64,
+    /// This window's remembered place and size; `Rect::NOTHING` until the first
+    /// frame gives it a default. Updated from the window manager every frame.
+    pub rect: Rect,
+    /// The title last sent to the window manager, so it follows the picture.
+    pub title: String,
+    /// Whether the window has been created yet: its place and size are given to
+    /// the window manager once, on the frame it opens. Repeating them every
+    /// frame made the window walk across the desktop, since the place read back
+    /// from the window manager includes its frame and was fed back in as the
+    /// window's own corner.
+    pub placed: bool,
     pub dir: PathBuf,
     pub items: Vec<PathBuf>,
     pub index: usize,
@@ -1663,11 +1758,27 @@ pub struct Viewer {
     /// The panel's wheel state, kept apart from the picture's so scaling the
     /// words and zooming the picture cannot eat each other's notches.
     pub info_wheel: Wheel,
+    /// The pane size and picture pixel size last drawn, so the zoom buttons and
+    /// keys can move the real scale by fixed one-percentage-point steps.
+    pub last_pane: Vec2,
+    pub last_src: [usize; 2],
+    /// The window's pixels-per-point on the last frame (2.0 on a 200 % display),
+    /// so the percentage read-out and the ±1 % zoom steps speak in real screen
+    /// pixels: 100 % is the picture at its own size, no zoom.
+    pub last_ppp: f32,
+    /// Width each wrapped top row measured on the last frame, and the bottom
+    /// row's, so the next frame can centre it without drawing it twice.
+    pub top_row_w: [f32; 2],
+    pub bottom_row_w: f32,
 }
 
 impl Viewer {
     pub fn new(dir: PathBuf, items: Vec<PathBuf>, index: usize, play: bool) -> Self {
         let mut v = Self {
+            id: 0,
+            rect: Rect::NOTHING,
+            title: String::new(),
+            placed: false,
             dir,
             items,
             index,
@@ -1685,6 +1796,11 @@ impl Viewer {
             meta: None,
             info_scale: INFO_SCALE_DEFAULT,
             info_wheel: Wheel::default(),
+            last_pane: Vec2::ZERO,
+            last_src: [0, 0],
+            last_ppp: 1.0,
+            top_row_w: [0.0; 2],
+            bottom_row_w: 0.0,
         };
         if play {
             v.slide = Some(Slide::new(SLIDE_DEFAULT));
@@ -1786,7 +1902,65 @@ impl Viewer {
         }
     }
 
-    /// Back to 100 % and the middle of the pane — both pictures when a
+    /// One click of + or − moves the real on-screen scale by one percentage
+    /// point of the picture's own pixels, not by a multiplicative step: the
+    /// read-out in the bar goes 100 % → 101 % whatever the fit scale is. The
+    /// wheel is left to make the bigger leaps.
+    pub fn zoom_by_points(&mut self, direction: f32) {
+        let (pane, src) = (self.last_pane, self.last_src);
+        if src[0] == 0 || src[1] == 0 || pane.x <= 0.0 || pane.y <= 0.0 {
+            // The picture has not been drawn yet: fall back to the step so the
+            // key is never lost.
+            let factor = if direction > 0.0 { 1.0 + ZOOM_POINT_STEP } else { 1.0 / (1.0 + ZOOM_POINT_STEP) };
+            self.zoom_by(factor);
+            return;
+        }
+        let fit = (pane.x / src[0] as f32).min(pane.y / src[1] as f32) * self.last_ppp.max(0.01);
+        if fit <= 0.0 {
+            return;
+        }
+        let shown = if self.fit { fit } else { fit * self.zoom };
+        let want = (shown + direction * ZOOM_POINT_STEP).max(ZOOM_POINT_STEP);
+        self.zoom = clamp_zoom(want / fit);
+        self.fit = false;
+        let (z, p) = (self.zoom, self.pan);
+        if let Some(cmp) = self.compare.as_mut() {
+            if compare_synced(cmp.mode, cmp.sync) {
+                cmp.zoom_b = z;
+                cmp.pan_b = p;
+            }
+        }
+    }
+
+    /// Show the picture at its own size: one picture pixel per screen pixel
+    /// (100 % in the bar), whatever the display's scale factor. Works from
+    /// what was drawn last frame, like `zoom_by_points`.
+    pub fn zoom_to_actual(&mut self) {
+        let (pane, src, ppp) = (self.last_pane, self.last_src, self.last_ppp.max(0.01));
+        if src[0] == 0 || src[1] == 0 || pane.x <= 0.0 || pane.y <= 0.0 {
+            self.fit = false;
+            self.zoom = 1.0;
+            self.pan = Vec2::ZERO;
+            return;
+        }
+        let fit = (pane.x / src[0] as f32).min(pane.y / src[1] as f32) * ppp;
+        if fit <= 0.0 {
+            return;
+        }
+        self.zoom = clamp_zoom((1.0 / fit).max(ZOOM_MIN));
+        self.pan = Vec2::ZERO;
+        self.fit = false;
+        self.wheel.reset();
+        let (z, p) = (self.zoom, self.pan);
+        if let Some(cmp) = self.compare.as_mut() {
+            if compare_synced(cmp.mode, cmp.sync) {
+                cmp.zoom_b = z;
+                cmp.pan_b = p;
+            }
+        }
+    }
+
+    /// Back to Fit and the middle of the pane — both pictures when a
     /// comparison is open.
     pub fn reset_zoom(&mut self) {
         self.zoom = 1.0;
@@ -1826,6 +2000,106 @@ impl Viewer {
         self.slide = None;
         true
     }
+
+    /// The title of the window this viewer opens: the picture on screen and the
+    /// app's name, so the task switcher and the title bar say what is inside.
+    pub fn window_title(&self) -> String {
+        format!("{} — DolphinCraft Picture Viewer", self.name())
+    }
+
+    /// Keys the viewer window owns while it has the keyboard: arrows page,
+    /// Space plays, + and − zoom, Esc closes. Returned rather than applied so
+    /// the caller can toast and write the settings.
+    pub fn handle_keys(
+        &mut self,
+        ctx: &egui::Context,
+        saved_slide: f32,
+        saved_fade: bool,
+    ) -> ViewerKeys {
+        let mut out = ViewerKeys::default();
+        let mut want_prompt = false;
+        ctx.input_mut(|i| {
+            use egui::Key;
+            if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
+                out.close = true;
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::ArrowRight) {
+                self.step(1);
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft) {
+                self.step(-1);
+            }
+            // The four keys every picture viewer has: Page Down and Page Up are
+            // one picture on, one picture back (the arrows without the wrap),
+            // and Home and End take the first and the last picture of the strip.
+            if i.consume_key(egui::Modifiers::NONE, Key::PageDown) {
+                self.step(1);
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::PageUp) {
+                self.step(-1);
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::Home) {
+                self.jump(0);
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::End) {
+                let last = self.items.len().saturating_sub(1);
+                self.jump(last);
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::Space) {
+                if self.slide.is_some() {
+                    self.slide = None;
+                } else {
+                    self.slide = Some(Slide::remembered(saved_slide, saved_fade));
+                }
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::Plus)
+                || i.consume_key(egui::Modifiers::NONE, Key::Equals)
+            {
+                self.zoom_by_points(1.0);
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::Minus) {
+                self.zoom_by_points(-1.0);
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::Num0) {
+                self.reset_zoom();
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::Num1) {
+                self.zoom_to_actual();
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::C) && !self.start_compare() {
+                out.needs_two = true;
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::I) {
+                self.show_info = !self.show_info;
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::P) {
+                // P is "show me the prompt": with the details panel closed by
+                // default the first press has to open it, or the key would do
+                // nothing at all on a fresh picture.
+                if self.show_info {
+                    want_prompt = true;
+                } else {
+                    self.show_info = true;
+                }
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::F) {
+                self.fullscreen = !self.fullscreen;
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::Questionmark) {
+                self.show_help = !self.show_help;
+            }
+        });
+        out.want_prompt = want_prompt;
+        out
+    }
+}
+
+/// What one frame of the viewer's own keys asked for.
+#[derive(Default, Clone, Copy)]
+pub struct ViewerKeys {
+    pub close: bool,
+    pub needs_two: bool,
+    pub want_prompt: bool,
 }
 
 /// The viewer's own drawing helpers, kept out of `impl App` so the borrow of the
@@ -1905,6 +2179,18 @@ impl crate::App {
     /// Open the viewer on a picture, with the pane's pictures as the run to page
     /// through.
     pub fn open_viewer(&mut self, path: &Path, play: bool) {
+        // A picture already on show in one of the viewer windows: bring that
+        // window to the front rather than opening a second copy of it. Any
+        // other picture opens in a window of its own.
+        if let Some(pos) = self
+            .viewers
+            .iter()
+            .position(|v| v.current().map(|p| p.as_path()) == Some(path))
+        {
+            let v = self.viewers.remove(pos);
+            self.viewers.push(v);
+            return;
+        }
         let pane = self.pane();
         let mut items = pane.gallery_images();
         if items.len() < 2 {
@@ -1953,815 +2239,978 @@ impl crate::App {
         let interval = clamp_slide(self.config.slide_secs);
         let fade = self.config.slide_fade;
         let mut viewer = Viewer::new(dir, items, index, play);
+        viewer.id = self.next_viewer_id;
+        self.next_viewer_id += 1;
         viewer.info_scale = clamp_info_scale(self.config.info_scale);
         if let Some(slide) = viewer.slide.as_mut() {
             slide.interval = interval;
             slide.fade = fade;
             slide.next_at = Instant::now() + Duration::from_secs_f32(interval);
         }
-        self.viewer = Some(viewer);
+        self.viewers.push(viewer);
     }
 
-    /// Keys the viewer owns while it is open: arrows page, Space plays, + and −
-    /// zoom, Esc closes. Returned as `true` when the key belonged to the viewer.
-    pub fn viewer_keys(&mut self, ctx: &egui::Context) -> bool {
-        // Space starts a show at the interval and fade the person last set, so
-        // the 1.5 s default is a starting point rather than a reset.
-        let saved_slide = clamp_slide(self.config.slide_secs);
-        let saved_fade = self.config.slide_fade;
-        let mut close = false;
-        let mut needs_two = false;
-        let mut fullscreen = false;
-        // Added feature: P folds the prompt block in the viewer's side panel
-        // away and brings it back, the same switch its title row offers.
-        let mut want_prompt = false;
-        {
-            let Some(viewer) = self.viewer.as_mut() else {
-                return false;
-            };
-            ctx.input_mut(|i| {
-                use egui::Key;
-                if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
-                    close = true;
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::ArrowRight) {
-                    viewer.step(1);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft) {
-                    viewer.step(-1);
-                }
-                // The four keys every picture viewer has: Page Down and Page Up
-                // are one picture on, one picture back (the arrows without the
-                // wrap), and Home and End take the first and the last picture of
-                // the strip.
-                if i.consume_key(egui::Modifiers::NONE, Key::PageDown) {
-                    viewer.step(1);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::PageUp) {
-                    viewer.step(-1);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::Home) {
-                    viewer.jump(0);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::End) {
-                    let last = viewer.items.len().saturating_sub(1);
-                    viewer.jump(last);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::Space) {
-                    if viewer.slide.is_some() {
-                        viewer.slide = None;
-                    } else {
-                        viewer.slide = Some(Slide::remembered(saved_slide, saved_fade));
-                    }
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::Plus)
-                    || i.consume_key(egui::Modifiers::NONE, Key::Equals)
-                {
-                    viewer.zoom_by(ZOOM_BUTTON_STEP);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::Minus) {
-                    viewer.zoom_by(1.0 / ZOOM_BUTTON_STEP);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::Num0) {
-                    viewer.reset_zoom();
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::C) && !viewer.start_compare() {
-                    needs_two = true;
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::I) {
-                    viewer.show_info = !viewer.show_info;
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::P) {
-                    // P is "show me the prompt": with the details panel closed
-                    // by default the first press has to open it, or the key
-                    // would do nothing at all on a fresh picture.
-                    if viewer.show_info {
-                        want_prompt = true;
-                    } else {
-                        viewer.show_info = true;
-                    }
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::F) {
-                    viewer.fullscreen = !viewer.fullscreen;
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::Questionmark) {
-                    viewer.show_help = !viewer.show_help;
-                }
-            });
-            fullscreen = viewer.fullscreen;
-        }
-        if needs_two {
-            self.toast("A comparison needs two pictures in this folder.");
-        }
-        if want_prompt {
-            self.config.prompt_open = !self.config.prompt_open;
-            self.config_dirty = true;
-            let word = if self.config.prompt_open { "shown" } else { "folded away" };
-            self.toast(&format!("Prompt {word}."));
-        }
-        if close {
-            if fullscreen {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            }
-            self.viewer = None;
-        }
-        true
-    }
-
-    /// Draw the viewer over the whole window. Called after the normal chrome so
-    /// it covers the tab strip, the panels and the status bar, exactly as the
-    /// browser's `#viewer` covers its page.
+    /// Draw every open viewer in a window of its own.
+    ///
+    /// Each viewer is an immediate viewport: a real top-level window with the
+    /// window manager's own frame, so it can be dragged to another monitor, tiled
+    /// beside another window, and closed with its own close button. The keyboard
+    /// belongs to whichever viewer window is in front, because each viewport
+    /// receives its own input.
     pub fn viewer_ui(&mut self, ctx: &egui::Context) {
-        if self.viewer.is_none() {
+        if self.viewers.is_empty() {
             return;
         }
+        // Where a fresh window opens: centred on the main window's screen, so it
+        // appears in front of the window the person is looking at.
+        let main_screen = ctx
+            .input(|i| {
+                i.viewport()
+                    .outer_rect
+                    .map(|r| Rect::from_min_size(Pos2::ZERO, r.size()))
+            })
+            .unwrap_or_else(|| ctx.content_rect());
         // Starting a show from the bar uses the person's saved interval and
         // fade, the same ones the Space key and a fresh window use.
         let saved_slide = clamp_slide(self.config.slide_secs);
         let saved_fade = self.config.slide_fade;
-        let screen = ctx.screen_rect();
-        let mut close = false;
-        let mut open_compare_with_next = false;
-        let mut want_compare_close = false;
-        let mut want_swap = false;
-        let mut wanted_mode: Option<CompareMode> = None;
-        let mut prompt_message: Option<String> = None;
-        // Added feature: the prompt block folds away, and the choice is kept
-        // between runs. Taken out of the config here so the viewer's own borrow
-        // below stays clean, and put back when the frame is over.
-        let mut prompt_open = self.config.prompt_open;
 
-        // Keep the frame clock ticking while a slideshow runs or a fade is
-        // under way, and load whatever picture is on screen.
-        let now = Instant::now();
-        let mut slide_due = false;
-        let mut slide_interval = SLIDE_DEFAULT;
-        let mut fade = false;
-        if let Some(v) = self.viewer.as_ref() {
-            if let Some(s) = &v.slide {
-                slide_interval = s.interval;
-                fade = s.fade;
+        let mut i = 0;
+        while i < self.viewers.len() {
+            let mut viewer = self.viewers.remove(i);
+            if !viewer.rect.is_positive() {
+                viewer.rect = default_viewer_rect(main_screen, i);
             }
-        }
-
-        // "start full screen slideshow for images": the window is told once per
-        // change, whether the viewer opened as a slideshow or the person pressed
-        // F. Sending it every frame would make the window manager flap.
-        if let Some(v) = self.viewer.as_mut() {
-            if v.fullscreen != v.fullscreen_done {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(v.fullscreen));
-                v.fullscreen_done = v.fullscreen;
+            let vid = egui::ViewportId::from_hash_of(("picture_viewer", viewer.id));
+            let mut builder = egui::ViewportBuilder::default()
+                .with_title(viewer.window_title())
+                .with_min_inner_size([VIEWER_MIN_W, VIEWER_MIN_H])
+                .with_app_id("dolphincraft-picture-viewer");
+            // The place and size are the window manager's from here on: they are
+            // handed over once, when the window is created, and never forced
+            // again, so the window stays exactly where the person puts it.
+            if !viewer.placed {
+                builder = builder
+                    .with_inner_size(viewer.rect.size())
+                    .with_position(viewer.rect.min);
             }
-        }
+            if viewer.fullscreen {
+                builder = builder.with_fullscreen(true);
+            }
+            let mut closed = false;
 
-        // "extract meta data from prompt": the picture's own recipe is read when
-        // it comes up, but the details panel that shows it stays closed until
-        // the person asks for it.
-        if let Some(v) = self.viewer.as_mut() {
-            v.sync_meta();
-        }
-
-        egui::Area::new(Id::new("picture_viewer"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                ui.set_min_size(screen.size());
-                ui.painter()
-                    .rect_filled(screen, 0.0, theme::c(10, 12, 14));
-
-                let top = Rect::from_min_size(
-                    screen.min,
-                    Vec2::new(screen.width(), 46.0),
-                );
-                let bottom = Rect::from_min_size(
-                    Pos2::new(screen.left(), screen.bottom() - 44.0),
-                    Vec2::new(screen.width(), 44.0),
-                );
-                let canvas = Rect::from_min_max(
-                    Pos2::new(screen.left(), top.bottom()),
-                    Pos2::new(screen.right(), bottom.top()),
-                );
-
-                // A picture this size is what the browser shows behind its
-                // viewer: near-black, so the photograph is the bright thing.
-                ui.painter()
-                    .rect_filled(canvas, 0.0, theme::c(14, 16, 18));
-
-                let viewer = self.viewer.as_mut().unwrap();
-                let path = viewer.current().cloned().unwrap_or_default();
-                let tex = self.big.get(ctx, &path);
-
-                // The details panel is painted over the canvas, so while it is
-                // up its own area belongs to it rather than to the picture
-                // underneath. One rect, computed here, is what both the wheel
-                // below and the panel at the end of this frame use.
-                let info_rect =
-                    viewer.show_info.then(|| info_panel_rect(canvas, viewer.info_scale));
-                let over_info = info_rect.is_some_and(|r| {
-                    ui.input(|i| i.pointer.hover_pos())
-                        .is_some_and(|p| r.contains(p))
-                });
-
-                // Ctrl and the wheel over the panel scales its words — the way
-                // a page scales in a browser. One notch is one step, through the
-                // same duplicate-notch guard the picture's zoom uses, and the
-                // wheel events are taken out of the frame so the panel's scroll
-                // bar does not also move while its type is being resized.
-                if over_info && ui.input(|i| i.modifiers.command) {
-                    let units = wheel_units_in_frame(ui);
-                    let time = ui.input(|i| i.time);
-                    let steps = viewer.info_wheel.steps(time, units);
-                    if steps != 0 {
-                        let clamped = clamp_info_scale(
-                            viewer.info_scale * INFO_SCALE_STEP.powi(steps.min(6)),
-                        );
-                        if (clamped - viewer.info_scale).abs() > f32::EPSILON {
-                            viewer.info_scale = clamped;
-                        }
-                        ui.input_mut(|i| {
-                            i.events
-                                .retain(|e| !matches!(e, egui::Event::MouseWheel { .. }))
-                        });
-                        ui.ctx().request_repaint();
-                    }
+            ctx.show_viewport_immediate(vid, builder, |vctx, _class| {
+                viewer.placed = true;
+                // The window manager's own close button.
+                if vctx.input(|i| i.viewport().close_requested()) {
+                    closed = true;
+                }
+                // "start full screen slideshow for images": the window is told
+                // once per change, whether the viewer opened as a slideshow or
+                // the person pressed F. Sending it every frame would make the
+                // window manager flap.
+                if viewer.fullscreen != viewer.fullscreen_done {
+                    vctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                        viewer.fullscreen,
+                    ));
+                    viewer.fullscreen_done = viewer.fullscreen;
+                }
+                // The title bar names the picture on screen, so paging renames
+                // the window too.
+                let title = viewer.window_title();
+                if title != viewer.title {
+                    vctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+                    viewer.title = title;
                 }
 
-                // ---- picture area ----------------------------------------
-                // A comparison handles its own pointer: each picture has to be
-                // zoomed and panned on its own (or together while synced), so a
-                // single drag area over the whole canvas would be wrong.
-                let comparing = viewer.compare.is_some();
-                if !comparing {
-                    let drag = ui.interact(canvas, Id::new("viewer_canvas"), Sense::click_and_drag());
-                    if drag.dragged() {
-                        viewer.pan += drag.drag_delta();
-                    }
-                    if drag.double_clicked() {
-                        if viewer.zoom > 1.01 {
-                            viewer.reset_zoom();
-                        } else {
-                            viewer.zoom = 2.0;
-                            viewer.pan = Vec2::ZERO;
-                            viewer.fit = false;
-                        }
-                    }
-                    if drag.hovered() && !over_info {
-                        // One notch is one step: the wheel is read as events, not
-                        // as a smoothed delta that lasts a dozen frames.
+                // Keys the viewer window owns while it has the keyboard.
+                let keys = viewer.handle_keys(vctx, saved_slide, saved_fade);
+                if keys.needs_two {
+                    self.toast("A comparison needs two pictures in this folder.");
+                }
+                if keys.close {
+                    closed = true;
+                }
+                // Added feature: P folds the prompt block in the viewer's side
+                // panel away and brings it back, the same switch its title row
+                // offers.
+                if keys.want_prompt {
+                    self.config.prompt_open = !self.config.prompt_open;
+                    self.config_dirty = true;
+                    let word = if self.config.prompt_open {
+                        "shown"
+                    } else {
+                        "folded away"
+                    };
+                    self.toast(&format!("Prompt {word}."));
+                }
+
+                // "extract meta data from prompt": the picture's own recipe is
+                // read when it comes up, but the details panel that shows it
+                // stays closed until the person asks for it.
+                viewer.sync_meta();
+
+                let now = Instant::now();
+                let mut close = false;
+                let mut open_compare_with_next = false;
+                let mut want_compare_close = false;
+                let mut want_swap = false;
+                let mut wanted_mode: Option<CompareMode> = None;
+                let mut prompt_message: Option<String> = None;
+                // Added feature: the prompt block folds away, and the choice is
+                // kept between runs. Taken out of the config here so the
+                // viewer's own borrow below stays clean, and put back when the
+                // frame is over.
+                let mut prompt_open = self.config.prompt_open;
+                // Keep the frame clock ticking while a slideshow runs or a fade
+                // is under way.
+                let mut slide_due = false;
+                let mut fade = false;
+                if let Some(s) = viewer.slide.as_ref() {
+                    fade = s.fade;
+                }
+
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(vctx, |ui| {
+                        let win = ui.max_rect();
+                    ui.painter()
+                        .rect_filled(win, 0.0, theme::c(10, 12, 14));
+
+                    let top = Rect::from_min_size(
+                        win.min,
+                        Vec2::new(win.width(), viewer_top_height(win.width())),
+                    );
+                    let bottom = Rect::from_min_size(
+                        Pos2::new(win.left(), win.bottom() - 44.0),
+                        Vec2::new(win.width(), 44.0),
+                    );
+                    let canvas = Rect::from_min_max(
+                        Pos2::new(win.left(), top.bottom()),
+                        Pos2::new(win.right(), bottom.top()),
+                    );
+
+
+                    // A picture this size is what the browser shows behind its
+                    // viewer: near-black, so the photograph is the bright thing.
+                    ui.painter()
+                        .rect_filled(canvas, 0.0, theme::c(14, 16, 18));
+
+                    let path = viewer.current().cloned().unwrap_or_default();
+                    let tex = self.big.get(vctx, &path);
+                    // What the zoom buttons measure their one-percentage-point
+                    // steps against: the pane being drawn in and the picture's
+                    // own pixel size.
+                    viewer.last_pane = canvas.size();
+                    viewer.last_ppp = vctx.pixels_per_point();
+                    viewer.last_src = tex
+                        .as_ref()
+                        .map(|t| t.size())
+                        .or_else(|| {
+                            probe_image_size(&path).map(|(w, h)| [w as usize, h as usize])
+                        })
+                        .unwrap_or([0, 0]);
+
+                    // The details panel is painted over the canvas, so while it is
+                    // up its own area belongs to it rather than to the picture
+                    // underneath. One rect, computed here, is what both the wheel
+                    // below and the panel at the end of this frame use.
+                    let info_rect =
+                        viewer.show_info.then(|| info_panel_rect(canvas, viewer.info_scale));
+                    let over_info = info_rect.is_some_and(|r| {
+                        ui.input(|i| i.pointer.hover_pos())
+                            .is_some_and(|p| r.contains(p))
+                    });
+
+                    // Ctrl and the wheel over the panel scales its words — the way
+                    // a page scales in a browser. One notch is one step, through the
+                    // same duplicate-notch guard the picture's zoom uses, and the
+                    // wheel events are taken out of the frame so the panel's scroll
+                    // bar does not also move while its type is being resized.
+                    if over_info && ui.input(|i| i.modifiers.command) {
                         let units = wheel_units_in_frame(ui);
                         let time = ui.input(|i| i.time);
-                        let steps = viewer.wheel.steps(time, units);
+                        let steps = viewer.info_wheel.steps(time, units);
                         if steps != 0 {
-                            let factor = if steps > 0 {
-                                ZOOM_WHEEL_IN.powi(steps.min(4))
-                            } else {
-                                ZOOM_WHEEL_OUT.powi((-steps).min(4))
-                            };
-                            if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-                                let (z, p) = zoom_about(
-                                    viewer.zoom,
-                                    viewer.pan,
-                                    pos - canvas.center(),
-                                    factor,
-                                );
-                                viewer.zoom = z;
-                                viewer.pan = p;
+                            let clamped = clamp_info_scale(
+                                viewer.info_scale * INFO_SCALE_STEP.powi(steps.min(6)),
+                            );
+                            if (clamped - viewer.info_scale).abs() > f32::EPSILON {
+                                viewer.info_scale = clamped;
                             }
-                            viewer.fit = false;
+                            ui.input_mut(|i| {
+                                i.events
+                                    .retain(|e| !matches!(e, egui::Event::MouseWheel { .. }))
+                            });
+                            ui.ctx().request_repaint();
                         }
                     }
-                }
 
-                if comparing {
-                    let Viewer {
-                        zoom,
-                        pan,
-                        wheel,
-                        compare,
-                        ..
-                    } = viewer;
-                    draw_compare(
-                        ui,
-                        canvas,
-                        zoom,
-                        pan,
-                        wheel,
-                        compare.as_mut().unwrap(),
-                        &mut self.big,
-                        ctx,
-                    );
-                } else if let Some(tex) = tex.clone() {
-                    let src = tex.size();
-                    if src[0] > 0 && src[1] > 0 {
-                        {
-                            let fit = (canvas.width() / src[0] as f32)
-                                .min(canvas.height() / src[1] as f32);
-                            let scale = if viewer.fit { fit } else { fit * viewer.zoom };
-                            let size = Vec2::new(src[0] as f32 * scale, src[1] as f32 * scale);
-                            let max_pan = Vec2::new(
-                                ((size.x - canvas.width()) * 0.5).max(0.0),
-                                ((size.y - canvas.height()) * 0.5).max(0.0),
-                            );
-                            viewer.pan.x = viewer.pan.x.clamp(-max_pan.x, max_pan.x);
-                            viewer.pan.y = viewer.pan.y.clamp(-max_pan.y, max_pan.y);
-                            let alpha = if fade && viewer.slide.is_some() {
-                                let elapsed =
-                                    now.duration_since(viewer.shown_at).as_millis() as f32
-                                        / FADE_MS as f32;
-                                (elapsed.min(1.0) * 255.0) as u8
-                            } else {
-                                255
-                            };
-                            ui.painter().image(
-                                tex.id(),
-                                Rect::from_center_size(canvas.center() + viewer.pan, size),
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::from_white_alpha(alpha),
-                            );
+                    // ---- picture area ----------------------------------------
+                    // A comparison handles its own pointer: each picture has to be
+                    // zoomed and panned on its own (or together while synced), so a
+                    // single drag area over the whole canvas would be wrong.
+                    let comparing = viewer.compare.is_some();
+                    if !comparing {
+                        let drag = ui.interact(canvas, Id::new("viewer_canvas"), Sense::click_and_drag());
+                        if drag.dragged() {
+                            viewer.pan += drag.drag_delta();
                         }
-                    }
-                } else {
-                    // A picture the decoder refused should not look like one
-                    // that is still arriving: say which it is.
-                    let refused = viewer
-                        .current()
-                        .map(|p| self.big.has_failed(p))
-                        .unwrap_or(false);
-                    let (note, colour) = if refused {
-                        (
-                            "This file could not be opened as a picture",
-                            theme::c(220, 170, 140),
-                        )
-                    } else {
-                        ("Loading picture…", theme::text_dim())
-                    };
-                    ui.painter().text(
-                        canvas.center(),
-                        Align2::CENTER_CENTER,
-                        note,
-                        FontId::proportional(14.0),
-                        colour,
-                    );
-                }
-
-                // ---- top bar ---------------------------------------------
-                ui.painter()
-                    .rect_filled(top, 0.0, theme::c(20, 23, 26));
-                ui.painter().line_segment(
-                    [Pos2::new(top.left(), top.bottom()), Pos2::new(top.right(), top.bottom())],
-                    Stroke::new(1.0, theme::c(38, 43, 48)),
-                );
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(top.shrink2(Vec2::new(10.0, 6.0)))
-                        .layout(Layout::left_to_right(Align::Center)),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if bar_button(ui, "close", "", false)
-                            .on_hover_text("Close (Esc)")
-                            .clicked()
-                        {
-                            close = true;
-                        }
-                        let name = viewer.name();
-                        let shown = elide(ui, &name, 420.0, FontId::proportional(13.0));
-                        ui.label(egui::RichText::new(shown).size(13.0).color(theme::text()));
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} / {}",
-                                viewer.index + 1,
-                                viewer.items.len()
-                            ))
-                            .size(11.0)
-                            .color(theme::text_faint()),
-                        );
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if bar_button(ui, "info", "", viewer.show_info)
-                                .on_hover_text("Picture details (I)")
-                                .clicked()
-                            {
-                                viewer.show_info = !viewer.show_info;
-                            }
-                            if bar_button(ui, "", "?", viewer.show_help)
-                                .on_hover_text("Keys (?)")
-                                .clicked()
-                            {
-                                viewer.show_help = !viewer.show_help;
-                            }
-                            if bar_button(
-                                ui,
-                                "",
-                                if viewer.fullscreen { "windowed" } else { "full screen" },
-                                viewer.fullscreen,
-                            )
-                            .on_hover_text("Fill the screen (F)")
-                            .clicked()
-                            {
-                                viewer.fullscreen = !viewer.fullscreen;
-                            }
-                            ui.add_space(4.0);
-                            let playing = viewer.slide.is_some();
-                            if bar_button(ui, if playing { "pause" } else { "play" }, "", playing)
-                                .on_hover_text("Slideshow (Space)")
-                                .clicked()
-                            {
-                                if playing {
-                                    viewer.slide = None;
-                                } else {
-                                    viewer.slide =
-                                        Some(Slide::remembered(saved_slide, saved_fade));
-                                }
-                            }
-                            if let Some(slide) = viewer.slide.as_mut() {
-                                let mut secs = slide.interval;
-                                let slider = ui.add_sized(
-                                    Vec2::new(64.0, 16.0),
-                                    egui::Slider::new(
-                                        &mut secs,
-                                        SLIDE_MIN..=10.0,
-                                    )
-                                    .show_value(false)
-                                    .step_by(SLIDE_STEP as f64),
-                                );
-                                if slider.changed() {
-                                    slide.interval = clamp_slide(secs);
-                                    slide.next_at = now
-                                        + Duration::from_secs_f32(slide.interval);
-                                }
-                                ui.label(
-                                    egui::RichText::new(format!("{:.1}s", slide.interval))
-                                        .size(10.5)
-                                        .color(theme::text_faint()),
-                                );
-                                let mut fade_on = slide.fade;
-                                if ui
-                                    .add(egui::Checkbox::new(
-                                        &mut fade_on,
-                                        egui::RichText::new("Fade").size(11.0),
-                                    ))
-                                    .changed()
-                                {
-                                    slide.fade = fade_on;
-                                }
-                            }
-                            ui.add_space(4.0);
-                            let comparing = viewer.compare.is_some();
-                            if bar_button(ui, "compare", "Compare", comparing)
-                                .on_hover_text("Compare with the next picture (C)")
-                                .clicked()
-                            {
-                                if comparing {
-                                    want_compare_close = true;
-                                } else {
-                                    open_compare_with_next = true;
-                                }
-                            }
-                            ui.add_space(4.0);
-                            // Added right to left, so they read "− 100 % +" on
-                            // screen, the way the browser's compare bar does.
-                            if bar_button(ui, "plus", "", false)
-                                .on_hover_text("Zoom in")
-                                .clicked()
-                            {
-                                viewer.zoom_by(ZOOM_BUTTON_STEP);
-                            }
-                            // With Sync off in Side mode the two pictures hold
-                            // their own zoom, so the read-out names both, the way
-                            // the browser's `updateCompareZoomLabel` does.
-                            let pct_a = (viewer.zoom * 100.0).round() as u32;
-                            let zoom_text = match viewer.compare.as_ref() {
-                                Some(c) if !compare_synced(c.mode, c.sync) => format!(
-                                    "{pct_a}% / {}%",
-                                    (c.zoom_b * 100.0).round() as u32
-                                ),
-                                _ => format!("{pct_a}%"),
-                            };
-                            ui.label(
-                                egui::RichText::new(zoom_text)
-                                    .size(11.0)
-                                    .color(theme::text_dim()),
-                            );
-                            if bar_button(ui, "minus", "", false)
-                                .on_hover_text("Zoom out")
-                                .clicked()
-                            {
-                                viewer.zoom_by(1.0 / ZOOM_BUTTON_STEP);
-                            }
-                            if bar_button(ui, "fit", "Fit", viewer.fit)
-                                .on_hover_text("Fit to window (0)")
-                                .clicked()
-                            {
+                        if drag.double_clicked() {
+                            if viewer.zoom > 1.01 {
                                 viewer.reset_zoom();
+                            } else {
+                                viewer.zoom = 2.0;
+                                viewer.pan = Vec2::ZERO;
+                                viewer.fit = false;
                             }
-                        });
-                    },
-                );
+                        }
+                        if drag.hovered() && !over_info {
+                            // One notch is one step: the wheel is read as events, not
+                            // as a smoothed delta that lasts a dozen frames.
+                            let units = wheel_units_in_frame(ui);
+                            let time = ui.input(|i| i.time);
+                            let steps = viewer.wheel.steps(time, units);
+                            if steps != 0 {
+                                let factor = if steps > 0 {
+                                    ZOOM_WHEEL_IN.powi(steps.min(4))
+                                } else {
+                                    ZOOM_WHEEL_OUT.powi((-steps).min(4))
+                                };
+                                if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                                    let (z, p) = zoom_about(
+                                        viewer.zoom,
+                                        viewer.pan,
+                                        pos - canvas.center(),
+                                        factor,
+                                    );
+                                    viewer.zoom = z;
+                                    viewer.pan = p;
+                                }
+                                viewer.fit = false;
+                            }
+                        }
+                    }
 
-                // ---- bottom bar ------------------------------------------
-                ui.painter()
-                    .rect_filled(bottom, 0.0, theme::c(20, 23, 26));
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(bottom.left(), bottom.top()),
-                        Pos2::new(bottom.right(), bottom.top()),
-                    ],
-                    Stroke::new(1.0, theme::c(38, 43, 48)),
-                );
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(bottom.shrink2(Vec2::new(10.0, 6.0)))
-                        .layout(Layout::left_to_right(Align::Center)),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if bar_button(ui, "chevron_left", "Previous", false)
-                            .on_hover_text("Previous picture (←)")
-                            .clicked()
-                        {
-                            viewer.step(-1);
-                        }
-                        if bar_button(ui, "chevron_right", "Next", false)
-                            .on_hover_text("Next picture (→)")
-                            .clicked()
-                        {
-                            viewer.step(1);
-                        }
-                        ui.add_space(6.0);
-                        let caption = match probe_image_size(&path) {
-                            Some((w, h)) => format!(
-                                "{} × {} · {} · {} · {}",
-                                w,
-                                h,
-                                ratio_label(w, h),
-                                megapixels(w, h),
-                                fsutil::format_size(file_size(&path))
-                            ),
-                            None => fsutil::format_size(file_size(&path)),
-                        };
-                        if viewer.show_info {
-                            let entry = Entry::from_path(&path);
-                            let long = format!(
-                                "{} · {} · modified {}",
-                                caption,
-                                entry.type_label(),
-                                fsutil::human_date(entry.modified)
+                    if comparing {
+                        let Viewer {
+                            zoom,
+                            pan,
+                            wheel,
+                            compare,
+                            ..
+                        } = &mut viewer;
+                        draw_compare(
+                            ui,
+                            canvas,
+                            zoom,
+                            pan,
+                            wheel,
+                            compare.as_mut().unwrap(),
+                            &mut self.big,
+                            vctx,
                             );
-                            ui.label(
-                                egui::RichText::new(elide(ui, &long, 700.0, FontId::proportional(11.5)))
-                                    .size(11.5)
-                                    .color(theme::text_dim()),
-                            );
+                    } else if let Some(tex) = tex.clone() {
+                        let src = tex.size();
+                        if src[0] > 0 && src[1] > 0 {
+                            {
+                                let fit = (canvas.width() / src[0] as f32)
+                                    .min(canvas.height() / src[1] as f32);
+                                let scale = if viewer.fit { fit } else { fit * viewer.zoom };
+                                let size = Vec2::new(src[0] as f32 * scale, src[1] as f32 * scale);
+                                let max_pan = Vec2::new(
+                                    ((size.x - canvas.width()) * 0.5).max(0.0),
+                                    ((size.y - canvas.height()) * 0.5).max(0.0),
+                                );
+                                viewer.pan.x = viewer.pan.x.clamp(-max_pan.x, max_pan.x);
+                                viewer.pan.y = viewer.pan.y.clamp(-max_pan.y, max_pan.y);
+                                let alpha = if fade && viewer.slide.is_some() {
+                                    let elapsed =
+                                        now.duration_since(viewer.shown_at).as_millis() as f32
+                                            / FADE_MS as f32;
+                                    (elapsed.min(1.0) * 255.0) as u8
+                                } else {
+                                    255
+                                };
+                                ui.painter().image(
+                                    tex.id(),
+                                    Rect::from_center_size(canvas.center() + viewer.pan, size),
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::from_white_alpha(alpha),
+                                );
+                            }
+                        }
+                    } else {
+                        // A picture the decoder refused should not look like one
+                        // that is still arriving: say which it is.
+                        let refused = viewer
+                            .current()
+                            .map(|p| self.big.has_failed(p))
+                            .unwrap_or(false);
+                        let (note, colour) = if refused {
+                            (
+                                "This file could not be opened as a picture",
+                                theme::c(220, 170, 140),
+                            )
                         } else {
-                            ui.label(
-                                egui::RichText::new(caption)
-                                    .size(11.5)
-                                    .color(theme::text_faint()),
-                            );
-                        }
+                            ("Loading picture…", theme::text_dim())
+                        };
+                        ui.painter().text(
+                            canvas.center(),
+                            Align2::CENTER_CENTER,
+                            note,
+                            FontId::proportional(14.0),
+                            colour,
+                        );
+                    }
 
-                        if let Some(cmp) = viewer.compare.as_mut() {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                if bar_button(ui, "swap", "Swap", false)
-                                    .on_hover_text("Swap the two pictures")
+                    // ---- top bar ---------------------------------------------
+                    ui.painter()
+                        .rect_filled(top, 0.0, theme::c(20, 23, 26));
+                    ui.painter().line_segment(
+                        [Pos2::new(top.left(), top.bottom()), Pos2::new(top.right(), top.bottom())],
+                        Stroke::new(1.0, theme::c(38, 43, 48)),
+                    );
+                    // A narrow window wraps: the name and counter keep the first
+                    // line and the buttons get a second line of their own rather
+                    // than overprinting them.
+                    let wrap_top = win.width() < VIEWER_TOP_WRAP_W;
+                    if wrap_top {
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(top.left(), top.top() + VIEWER_TOP_H),
+                                Pos2::new(top.right(), top.top() + VIEWER_TOP_H),
+                            ],
+                            Stroke::new(1.0, theme::c(30, 34, 38)),
+                        );
+                    }
+                    macro_rules! top_controls {
+                        ($ui:expr) => {{
+                            let ui = $ui;
+                                if bar_button(ui, "info", "", viewer.show_info)
+                                    .on_hover_text("Picture details (I)")
                                     .clicked()
                                 {
-                                    want_swap = true;
+                                    viewer.show_info = !viewer.show_info;
                                 }
-                                let mut sync = cmp.sync;
-                                if ui
-                                    .add(egui::Checkbox::new(
-                                        &mut sync,
-                                        egui::RichText::new("Sync").size(11.0),
-                                    ))
-                                    .changed()
+                                if bar_button(ui, "", "?", viewer.show_help)
+                                    .on_hover_text("Keys (?)")
+                                    .clicked()
                                 {
-                                    cmp.sync = sync;
-                                    if sync {
-                                        cmp.zoom_b = viewer.zoom;
-                                        cmp.pan_b = viewer.pan;
+                                    viewer.show_help = !viewer.show_help;
+                                }
+                                if bar_button(
+                                    ui,
+                                    "",
+                                    if viewer.fullscreen { "windowed" } else { "full win" },
+                                    viewer.fullscreen,
+                                )
+                                .on_hover_text("Fill the win (F)")
+                                .clicked()
+                                {
+                                    viewer.fullscreen = !viewer.fullscreen;
+                                }
+                                ui.add_space(4.0);
+                                let playing = viewer.slide.is_some();
+                                if bar_button(ui, if playing { "pause" } else { "play" }, "", playing)
+                                    .on_hover_text("Slideshow (Space)")
+                                    .clicked()
+                                {
+                                    if playing {
+                                        viewer.slide = None;
+                                    } else {
+                                        viewer.slide =
+                                            Some(Slide::remembered(saved_slide, saved_fade));
                                     }
                                 }
-                                for mode in [
-                                    CompareMode::Overlay,
-                                    CompareMode::Split,
-                                    CompareMode::Side,
-                                ] {
-                                    if bar_button(ui, mode.glyph(), mode.label(), cmp.mode == mode)
-                                        .clicked()
-                                        && cmp.mode != mode
-                                    {
-                                        cmp.mode = mode;
-                                        wanted_mode = Some(mode);
-                                    }
-                                }
-                                if cmp.mode == CompareMode::Overlay {
-                                    let mut op = cmp.opacity as f32;
+                                if let Some(slide) = viewer.slide.as_mut() {
+                                    let mut secs = slide.interval;
                                     let slider = ui.add_sized(
-                                        Vec2::new(88.0, 16.0),
-                                        egui::Slider::new(&mut op, 0.0..=100.0)
-                                            .show_value(false)
-                                            .suffix("%"),
+                                        Vec2::new(64.0, 16.0),
+                                        egui::Slider::new(
+                                            &mut secs,
+                                            SLIDE_MIN..=10.0,
+                                        )
+                                        .show_value(false)
+                                        .step_by(SLIDE_STEP as f64),
                                     );
                                     if slider.changed() {
-                                        cmp.opacity = op.round() as u8;
+                                        slide.interval = clamp_slide(secs);
+                                        slide.next_at = now
+                                            + Duration::from_secs_f32(slide.interval);
                                     }
                                     ui.label(
-                                        egui::RichText::new(format!("{}%", cmp.opacity))
+                                        egui::RichText::new(format!("{:.1}s", slide.interval))
                                             .size(10.5)
                                             .color(theme::text_faint()),
                                     );
-                                    ui.label(
-                                        egui::RichText::new("Opacity")
-                                            .size(11.0)
-                                            .color(theme::text_dim()),
-                                    );
+                                    let mut fade_on = slide.fade;
+                                    if ui
+                                        .add(egui::Checkbox::new(
+                                            &mut fade_on,
+                                            egui::RichText::new("Fade").size(11.0),
+                                        ))
+                                        .changed()
+                                    {
+                                        slide.fade = fade_on;
+                                    }
                                 }
-                            });
-                        }
-                    },
-                );
-
-                if viewer.show_help {
-                    let help = "Esc close   ← → page   PgUp PgDn page   Home End first/last   Space slideshow   + − zoom   0 fit   I details   P prompt   F full screen   C compare";
-                    ui.painter().text(
-                        Pos2::new(canvas.center().x, canvas.top() + 18.0),
-                        Align2::CENTER_CENTER,
-                        help,
-                        FontId::proportional(11.5),
-                        theme::text_faint(),
-                    );
-                }
-
-                // "extract meta data from prompt": the same block the
-                // information panel shows, laid over the picture so the person
-                // can read the prompt without leaving the slideshow.
-                // The details panel: the picture's recipe laid over the right
-                // of the canvas. It is one plate with one scroll bar, and its
-                // words scale with Ctrl and the wheel, so a long prompt is read
-                // by scrolling the panel rather than fighting a 150 px box.
-                if let Some(panel) = info_rect {
-                    let scale = clamp_info_scale(viewer.info_scale);
-                    let pad = 10.0 * scale.max(0.85);
-                    // The viewer's control panel is a palette surface, not a black
-                    // slab: its labels are drawn in the palette's text colour, which
-                    // is light in dark mode and dark in light mode.
-                    let panel_bg = theme::c(22, 26, 30);
-                    ui.painter().rect_filled(
-                        panel,
-                        CornerRadius::same(8),
-                        Color32::from_rgba_unmultiplied(
-                            panel_bg.r(),
-                            panel_bg.g(),
-                            panel_bg.b(),
-                            246,
-                        ),
-                    );
-                    ui.painter().rect_stroke(
-                        panel,
-                        CornerRadius::same(8),
-                        Stroke::new(1.0, theme::separator()),
-                        egui::StrokeKind::Inside,
-                    );
-                    let inner = panel.shrink(pad);
-                    ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(inner)
-                            .layout(Layout::top_down(Align::Min)),
-                        |ui| {
-                            ui.set_clip_rect(panel);
-                            // What the panel is, and the size its words are at,
-                            // so the Ctrl+wheel gesture is discoverable.
-                            ui.horizontal(|ui| {
+                                ui.add_space(4.0);
+                                let comparing = viewer.compare.is_some();
+                                if bar_button(ui, "compare", "Compare", comparing)
+                                    .on_hover_text("Compare with the next picture (C)")
+                                    .clicked()
+                                {
+                                    if comparing {
+                                        want_compare_close = true;
+                                    } else {
+                                        open_compare_with_next = true;
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                // Added right to left, so they read "− 100 % +" on
+                                // win, the way the browser's compare bar does.
+                                if bar_button(ui, "plus", "", false)
+                                    .on_hover_text("Zoom in (+1 %)")
+                                    .clicked()
+                                {
+                                    viewer.zoom_by_points(1.0);
+                                }
+                                // The read-out is the real scale on screen — the
+                                // size drawn as a share of the picture's own
+                                // pixels — not the zoom step, so a fitted picture
+                                // and a 2x upscale of it lined up the same size
+                                // show their difference (half the percentage).
+                                // With Sync off in Side mode the two pictures hold
+                                // their own zoom, so the read-out names both, the
+                                // way the browser's `updateCompareZoomLabel` does.
+                                let zoom_text = match viewer.compare.as_ref() {
+                                    Some(c) => {
+                                        let (pane_a, pane_b) = match c.mode {
+                                            CompareMode::Side => {
+                                                let half = (canvas.width() - 8.0) * 0.5;
+                                                (
+                                                    Vec2::new(half, canvas.height()),
+                                                    Vec2::new(half, canvas.height()),
+                                                )
+                                            }
+                                            _ => (canvas.size(), canvas.size()),
+                                        };
+                                        let src_a =
+                                            tex.as_ref().map(|t| t.size()).unwrap_or([0, 0]);
+                                        let src_b = self
+                                            .big
+                                            .get(vctx, &c.b)
+                                            .map(|t| t.size())
+                                            .unwrap_or([0, 0]);
+                                        let pct_a =
+                                            shown_percent(src_a, pane_a, viewer.zoom, false, viewer.last_ppp);
+                                        let pct_b =
+                                            shown_percent(src_b, pane_b, c.zoom_b, false, viewer.last_ppp);
+                                        if !compare_synced(c.mode, c.sync) {
+                                            format!("{pct_a}% / {pct_b}%")
+                                        } else {
+                                            format!("{pct_a}%")
+                                        }
+                                    }
+                                    None => {
+                                        let src =
+                                            tex.as_ref().map(|t| t.size()).unwrap_or([0, 0]);
+                                        format!(
+                                            "{}%",
+                                            shown_percent(
+                                                src,
+                                                canvas.size(),
+                                                viewer.zoom,
+                                                viewer.fit,
+                                                viewer.last_ppp,
+                                            )
+                                        )
+                                    }
+                                };
                                 ui.label(
-                                    egui::RichText::new("Picture details")
-                                        .size(11.5 * scale)
-                                        .strong()
+                                    egui::RichText::new(zoom_text)
+                                        .size(11.0)
+                                        .color(theme::text_dim()),
+                                )
+                                .on_hover_text(
+                                    "Scale on screen in real pixels — 100 % is the picture at its own size (key 1); 0 fits it to the window",
+                                );
+                                if bar_button(ui, "minus", "", false)
+                                    .on_hover_text("Zoom out (−1 %)")
+                                    .clicked()
+                                {
+                                    viewer.zoom_by_points(-1.0);
+                                }
+                                if bar_button(ui, "fit", "Fit", viewer.fit)
+                                    .on_hover_text("Fit to window (0)")
+                                    .clicked()
+                                {
+                                    viewer.reset_zoom();
+                                }
+                        }};
+                    }
+                    macro_rules! viewer_top_row {
+                        ($ui:expr, $row:expr, $row_w:expr) => {{
+                            let ui = &mut *$ui;
+                            if $row == 0 {
+                                if bar_button(ui, "close", "", false)
+                                    .on_hover_text("Close (Esc)")
+                                    .clicked()
+                                {
+                                    close = true;
+                                }
+                                let name = viewer.name();
+                                let max_name = if wrap_top {
+                                    ($row_w - 50.0).clamp(60.0, 420.0)
+                                } else {
+                                    420.0
+                                };
+                                let shown =
+                                    elide(ui, &name, max_name, FontId::proportional(13.0));
+                                ui.label(
+                                    egui::RichText::new(shown)
+                                        .size(13.0)
                                         .color(theme::text()),
                                 );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} / {}",
+                                        viewer.index + 1,
+                                        viewer.items.len()
+                                    ))
+                                    .size(11.0)
+                                    .color(theme::text_faint()),
+                                );
+                                if !wrap_top {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        top_controls!(ui);
+                                    });
+                                }
+                            } else {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{}% · Ctrl+wheel",
-                                            (scale * 100.0).round() as i32
-                                        ))
-                                        .size(9.5 * scale)
-                                        .color(theme::text_faint()),
-                                    );
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    top_controls!(ui);
                                 });
-                            });
-                            ui.add_space(3.0 * scale);
-                            ui.separator();
-                            // The bar stays visible: a panel that quietly runs
-                            // on past its own bottom edge reads as text being
-                            // cut off, which is the very complaint this panel
-                            // was rebuilt for.
-                            egui::ScrollArea::vertical()
-                                .id_salt("info_panel_scroll")
-                                .auto_shrink([false, false])
-                                .scroll_bar_visibility(
-                                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                                )
-                                .show(ui, |ui| {
-                                    // The scroll bar gets its own strip, or the
-                                    // last word of every wrapped line sits under it.
-                                    let w = (ui.available_width() - 12.0).max(80.0);
-                                    ui.set_width(w);
-                                    let shown = prompt_panel_filled(
-                                        ui,
-                                        viewer.meta.as_ref().and_then(|(_, m)| m.as_ref()),
-                                        viewer.meta.as_ref().map(|(p, _)| p.as_path()),
-                                        &mut prompt_open,
-                                        scale,
+                            }
+                        }};
+                    }
+                    let rows = if wrap_top { 2 } else { 1 };
+                    for row in 0..rows {
+                        let row_rect = if !wrap_top {
+                            top.shrink2(Vec2::new(10.0, 6.0))
+                        } else {
+                            Rect::from_min_max(
+                                Pos2::new(top.left(), top.top() + row as f32 * VIEWER_TOP_H),
+                                Pos2::new(
+                                    top.right(),
+                                    top.top() + (row as f32 + 1.0) * VIEWER_TOP_H,
+                                ),
+                            )
+                            .shrink2(Vec2::new(8.0, 4.0))
+                        };
+                        if !wrap_top {
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(row_rect)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    viewer_top_row!(ui, 0, row_rect.width());
+                                },
+                            );
+                            continue;
+                        }
+                        // The two wrapped rows are centred as rows: each frame
+                        // draws the row in a rect of the width it measured last
+                        // frame, sat in the middle of the bar; if the width moved
+                        // (playback started, info toggled) one repaint re-centres.
+                        let layout = if row == 0 {
+                            Layout::left_to_right(Align::Center)
+                        } else {
+                            Layout::right_to_left(Align::Center)
+                        };
+                        let needed = viewer.top_row_w[row];
+                        let pad = ((row_rect.width() - needed) * 0.5).max(0.0);
+                        let rect = if needed > 0.0 {
+                            Rect::from_min_max(
+                                Pos2::new(row_rect.left() + pad, row_rect.top()),
+                                Pos2::new(
+                                    (row_rect.left() + pad + needed).min(row_rect.right()),
+                                    row_rect.bottom(),
+                                ),
+                            )
+                        } else {
+                            row_rect
+                        };
+                        let resp = ui.scope_builder(
+                            egui::UiBuilder::new().max_rect(rect).layout(layout),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                viewer_top_row!(ui, row, row_rect.width());
+                            },
+                        );
+                        let measured = resp.response.rect.width();
+                        if (measured - viewer.top_row_w[row]).abs() > 0.5 {
+                            viewer.top_row_w[row] = measured;
+                            vctx.request_repaint();
+                        }
+                    }
+
+                    // ---- bottom bar ------------------------------------------
+                    ui.painter()
+                        .rect_filled(bottom, 0.0, theme::c(20, 23, 26));
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(bottom.left(), bottom.top()),
+                            Pos2::new(bottom.right(), bottom.top()),
+                        ],
+                        Stroke::new(1.0, theme::c(38, 43, 48)),
+                    );
+                    macro_rules! bottom_left {
+                        ($ui:expr) => {{
+                            let ui = &mut *$ui;
+                            if bar_button(ui, "chevron_left", "Previous", false)
+                                .on_hover_text("Previous picture (←)")
+                                .clicked()
+                            {
+                                viewer.step(-1);
+                            }
+                            if bar_button(ui, "chevron_right", "Next", false)
+                                .on_hover_text("Next picture (→)")
+                                .clicked()
+                            {
+                                viewer.step(1);
+                            }
+                            ui.add_space(6.0);
+                            // Comparing: the names of the pair go in the bar,
+                            // never written over the photographs.
+                            let (shown, colour) = match viewer.compare.as_ref() {
+                                Some(cmp) => {
+                                    let both = format!(
+                                        "{}  \u{2194}  {}",
+                                        file_label(&cmp.a),
+                                        file_label(&cmp.b)
                                     );
-                                    if let Some(msg) = shown.message {
-                                        prompt_message = Some(msg);
+                                    let room = (ui.available_width() - 8.0).max(80.0);
+                                    (
+                                        elide(ui, &both, room, FontId::proportional(11.5)),
+                                        theme::text_dim(),
+                                    )
+                                }
+                                None => {
+                                    let caption = match probe_image_size(&path) {
+                                        Some((w, h)) => format!(
+                                            "{} × {} · {} · {} · {}",
+                                            w,
+                                            h,
+                                            ratio_label(w, h),
+                                            megapixels(w, h),
+                                            fsutil::format_size(file_size(&path))
+                                        ),
+                                        None => fsutil::format_size(file_size(&path)),
+                                    };
+                                    if viewer.show_info {
+                                        let entry = Entry::from_path(&path);
+                                        let long = format!(
+                                            "{} · {} · modified {}",
+                                            caption,
+                                            entry.type_label(),
+                                            fsutil::human_date(entry.modified)
+                                        );
+                                        (
+                                            elide(ui, &long, 700.0, FontId::proportional(11.5)),
+                                            theme::text_dim(),
+                                        )
+                                    } else {
+                                        (caption, theme::text_faint())
+                                    }
+                                }
+                            };
+                            ui.label(
+                                egui::RichText::new(shown)
+                                    .size(11.5)
+                                    .color(colour),
+                            );
+                        }};
+                    }
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(bottom.shrink2(Vec2::new(10.0, 6.0)))
+                            .layout(Layout::left_to_right(Align::Center)),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let row_rect = bottom.shrink2(Vec2::new(10.0, 6.0));
+                            // Centred like the two top rows; with a comparison
+                            // open the extra controls need the right edge, so the
+                            // row keeps its old left/right split then.
+                            if viewer.compare.is_some() {
+                                let resp = ui.scope_builder(
+                                    egui::UiBuilder::new()
+                                        .max_rect(row_rect)
+                                        .layout(Layout::left_to_right(Align::Center)),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        bottom_left!(ui);
+                                    },
+                                );
+                                let _ = resp;
+                            } else {
+                                let needed = viewer.bottom_row_w;
+                                let pad = ((row_rect.width() - needed) * 0.5).max(0.0);
+                                let rect = if needed > 0.0 {
+                                    Rect::from_min_max(
+                                        Pos2::new(row_rect.left() + pad, row_rect.top()),
+                                        Pos2::new(
+                                            (row_rect.left() + pad + needed).min(row_rect.right()),
+                                            row_rect.bottom(),
+                                        ),
+                                    )
+                                } else {
+                                    row_rect
+                                };
+                                let resp = ui.scope_builder(
+                                    egui::UiBuilder::new()
+                                        .max_rect(rect)
+                                        .layout(Layout::left_to_right(Align::Center)),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        bottom_left!(ui);
+                                    },
+                                );
+                                let measured = resp.response.rect.width();
+                                if (measured - viewer.bottom_row_w).abs() > 0.5 {
+                                    viewer.bottom_row_w = measured;
+                                    vctx.request_repaint();
+                                }
+                            }
+
+                            if let Some(cmp) = viewer.compare.as_mut() {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    if bar_button(ui, "swap", "Swap", false)
+                                        .on_hover_text("Swap the two pictures")
+                                        .clicked()
+                                    {
+                                        want_swap = true;
+                                    }
+                                    let mut sync = cmp.sync;
+                                    if ui
+                                        .add(egui::Checkbox::new(
+                                            &mut sync,
+                                            egui::RichText::new("Sync").size(11.0),
+                                        ))
+                                        .changed()
+                                    {
+                                        cmp.sync = sync;
+                                        if sync {
+                                            cmp.zoom_b = viewer.zoom;
+                                            cmp.pan_b = viewer.pan;
+                                        }
+                                    }
+                                    for mode in [
+                                        CompareMode::Overlay,
+                                        CompareMode::Split,
+                                        CompareMode::Side,
+                                    ] {
+                                        if bar_button(ui, mode.glyph(), mode.label(), cmp.mode == mode)
+                                            .clicked()
+                                            && cmp.mode != mode
+                                        {
+                                            cmp.mode = mode;
+                                            wanted_mode = Some(mode);
+                                        }
+                                    }
+                                    if cmp.mode == CompareMode::Overlay {
+                                        let mut op = cmp.opacity as f32;
+                                        let slider = ui.add_sized(
+                                            Vec2::new(88.0, 16.0),
+                                            egui::Slider::new(&mut op, 0.0..=100.0)
+                                                .show_value(false)
+                                                .suffix("%"),
+                                        );
+                                        if slider.changed() {
+                                            cmp.opacity = op.round() as u8;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!("{}%", cmp.opacity))
+                                                .size(10.5)
+                                                .color(theme::text_faint()),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new("Opacity")
+                                                .size(11.0)
+                                                .color(theme::text_dim()),
+                                        );
                                     }
                                 });
+                            }
                         },
                     );
-                }
 
-if let Some(slide) = viewer.slide.as_mut() {
-                    if slide.tick(now) {
-                        slide_due = true;
+                    if viewer.show_help {
+                        let help = "Esc close   ← → page   PgUp PgDn page   Home End first/last   Space slideshow   + − zoom   0 fit   1 100 %   I details   P prompt   F full win   C compare";
+                        ui.painter().text(
+                            Pos2::new(canvas.center().x, canvas.top() + 18.0),
+                            Align2::CENTER_CENTER,
+                            help,
+                            FontId::proportional(11.5),
+                            theme::text_faint(),
+                        );
                     }
+
+                    // "extract meta data from prompt": the same block the
+                    // information panel shows, laid over the picture so the person
+                    // can read the prompt without leaving the slideshow.
+                    // The details panel: the picture's recipe laid over the right
+                    // of the canvas. It is one plate with one scroll bar, and its
+                    // words scale with Ctrl and the wheel, so a long prompt is read
+                    // by scrolling the panel rather than fighting a 150 px box.
+                    if let Some(panel) = info_rect {
+                        let scale = clamp_info_scale(viewer.info_scale);
+                        let pad = 10.0 * scale.max(0.85);
+                        // The viewer's control panel is a palette surface, not a black
+                        // slab: its labels are drawn in the palette's text colour, which
+                        // is light in dark mode and dark in light mode.
+                        let panel_bg = theme::c(22, 26, 30);
+                        ui.painter().rect_filled(
+                            panel,
+                            CornerRadius::same(8),
+                            Color32::from_rgba_unmultiplied(
+                                panel_bg.r(),
+                                panel_bg.g(),
+                                panel_bg.b(),
+                                246,
+                            ),
+                        );
+                        ui.painter().rect_stroke(
+                            panel,
+                            CornerRadius::same(8),
+                            Stroke::new(1.0, theme::separator()),
+                            egui::StrokeKind::Inside,
+                        );
+                        let inner = panel.shrink(pad);
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(inner)
+                                .layout(Layout::top_down(Align::Min)),
+                            |ui| {
+                                ui.set_clip_rect(panel);
+                                // What the panel is, and the size its words are at,
+                                // so the Ctrl+wheel gesture is discoverable.
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Picture details")
+                                            .size(11.5 * scale)
+                                            .strong()
+                                            .color(theme::text()),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{}% · Ctrl+wheel",
+                                                (scale * 100.0).round() as i32
+                                            ))
+                                            .size(9.5 * scale)
+                                            .color(theme::text_faint()),
+                                        );
+                                    });
+                                });
+                                ui.add_space(3.0 * scale);
+                                ui.separator();
+                                // The bar stays visible: a panel that quietly runs
+                                // on past its own bottom edge reads as text being
+                                // cut off, which is the very complaint this panel
+                                // was rebuilt for.
+                                egui::ScrollArea::vertical()
+                                    .id_salt("info_panel_scroll")
+                                    .auto_shrink([false, false])
+                                    .scroll_bar_visibility(
+                                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                    )
+                                    .show(ui, |ui| {
+                                        // The scroll bar gets its own strip, or the
+                                        // last word of every wrapped line sits under it.
+                                        let w = (ui.available_width() - 12.0).max(80.0);
+                                        ui.set_width(w);
+                                        let shown = prompt_panel_filled(
+                                            ui,
+                                            viewer.meta.as_ref().and_then(|(_, m)| m.as_ref()),
+                                            viewer.meta.as_ref().map(|(p, _)| p.as_path()),
+                                            &mut prompt_open,
+                                            scale,
+                                        );
+                                        if let Some(msg) = shown.message {
+                                            prompt_message = Some(msg);
+                                        }
+                                    });
+                            },
+                        );
+                    }
+
+                    });
+
+                // ---- what the frame asked for, applied to this window -----
+                if slide_due {
+                    viewer.step(1);
+                }
+                if close {
+                    closed = true;
+                }
+                if want_compare_close {
+                    viewer.compare = None;
+                }
+                // Swapping the pair is a new comparison, so both pictures start
+                // at 100 % in the middle — the browser's `swapCompareImages`
+                // resets its zoom too.
+                if want_swap {
+                    if let Some(c) = viewer.compare.as_mut() {
+                        if c.a != c.b {
+                            std::mem::swap(&mut c.a, &mut c.b);
+                        }
+                    }
+                    viewer.reset_zoom();
+                }
+                // A different mode frames the pair differently (one pane each,
+                // one split canvas, or two stacked), so the zoom starts again
+                // from Fit.
+                if let Some(mode) = wanted_mode {
+                    if let Some(c) = viewer.compare.as_mut() {
+                        c.mode = mode;
+                    }
+                    viewer.reset_zoom();
+                }
+                if open_compare_with_next && !viewer.start_compare() {
+                    self.toast("A comparison needs two pictures in this folder.");
+                }
+                if let Some(msg) = prompt_message {
+                    self.toast(&msg);
+                }
+                // The fold arrow (or P) belongs to the person, so the state goes
+                // back into the settings and is written out with the rest of
+                // them.
+                if prompt_open != self.config.prompt_open {
+                    self.config.prompt_open = prompt_open;
+                    self.config_dirty = true;
+                }
+                // The details panel's text size is the person's too: Ctrl and
+                // the wheel set it while the panel is up, and it is written out
+                // with the rest of the settings.
+                let scale = clamp_info_scale(viewer.info_scale);
+                if (scale - self.config.info_scale).abs() > 0.001 {
+                    self.config.info_scale = scale;
+                    self.config_dirty = true;
+                }
+                if viewer.slide.is_some() {
+                    vctx.request_repaint_after(Duration::from_millis(50));
                 }
             });
 
-        if slide_due {
-            if let Some(v) = self.viewer.as_mut() {
-                v.step(1);
+            if !closed {
+                self.viewers.insert(i, viewer);
             }
-        }
-        if close {
-            if let Some(v) = self.viewer.as_ref() {
-                if v.fullscreen {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                }
-            }
-            self.viewer = None;
-        }
-        if want_compare_close {
-            if let Some(v) = self.viewer.as_mut() {
-                v.compare = None;
-            }
-        }
-        // Swapping the pair is a new comparison, so both pictures start at 100 %
-        // in the middle — the browser's `swapCompareImages` resets its zoom too.
-        if want_swap {
-            if let Some(v) = self.viewer.as_mut() {
-                if let Some(c) = v.compare.as_mut() {
-                    if c.a != c.b {
-                        std::mem::swap(&mut c.a, &mut c.b);
-                    }
-                }
-                v.reset_zoom();
-            }
-        }
-        // A different mode frames the pair differently (one pane each, one split
-        // canvas, or two stacked), so the zoom starts again from Fit.
-        if let (Some(mode), Some(v)) = (wanted_mode, self.viewer.as_mut()) {
-            if let Some(c) = v.compare.as_mut() {
-                c.mode = mode;
-            }
-            v.reset_zoom();
-        }
-        if open_compare_with_next {
-            let started = self
-                .viewer
-                .as_mut()
-                .map(|v| v.start_compare())
-                .unwrap_or(false);
-            if !started {
-                self.toast("A comparison needs two pictures in this folder.");
-            }
-        }
-        if let Some(msg) = prompt_message {
-            self.toast(&msg);
-        }
-        // The fold arrow (or P) belongs to the person, so the state goes back
-        // into the settings and is written out with the rest of them.
-        if prompt_open != self.config.prompt_open {
-            self.config.prompt_open = prompt_open;
-            self.config_dirty = true;
-        }
-        // The details panel's text size is the person's too: Ctrl and the wheel
-        // set it while the panel is up, and it is written out with the rest of
-        // the settings so the next picture comes back at the size they chose.
-        if let Some(v) = self.viewer.as_ref() {
-            let scale = clamp_info_scale(v.info_scale);
-            if (scale - self.config.info_scale).abs() > 0.001 {
-                self.config.info_scale = scale;
-                self.config_dirty = true;
-            }
-        }
-        if let Some(v) = self.viewer.as_ref() {
-            if v.slide.is_some() {
-                ctx.request_repaint_after(Duration::from_millis(50));
-                let _ = slide_interval;
-            }
+            i += 1;
         }
     }
 }
@@ -2916,23 +3365,6 @@ fn draw_compare(
                 None => loading(ui, right),
             }
 
-            // A dark strip behind each name, otherwise the name is written on
-            // top of the photograph and cannot be read.
-            let painter = ui.painter();
-            for (pane, name) in [(left, file_label(&cmp.a)), (right, file_label(&cmp.b))] {
-                let strip = Rect::from_min_size(
-                    Pos2::new(pane.left(), pane.bottom() - 22.0),
-                    Vec2::new(pane.width(), 22.0),
-                );
-                painter.rect_filled(strip, 0.0, Color32::from_black_alpha(150));
-                painter.text(
-                    strip.center(),
-                    Align2::CENTER_CENTER,
-                    name,
-                    FontId::proportional(10.5),
-                    theme::on_scrim(),
-                );
-            }
         }
         CompareMode::Split => {
             // The two pictures share one frame, so they are always synced: the
@@ -3017,31 +3449,6 @@ fn draw_compare(
                 9.0,
                 theme::c(220, 226, 232),
             );
-            // Each name sits on a dark tab beside the divider: written straight
-            // onto a photograph it could not be read.
-            for (name, above) in [(file_label(&cmp.a), true), (file_label(&cmp.b), false)] {
-                let font = FontId::proportional(10.5);
-                let w = ui
-                    .painter()
-                    .layout_no_wrap(name.clone(), font.clone(), theme::text())
-                    .size()
-                    .x;
-                let y = if above {
-                    canvas.center().y - 30.0
-                } else {
-                    canvas.center().y + 30.0
-                };
-                let tab = Rect::from_min_size(Pos2::new(x - w - 14.0, y - 9.0), Vec2::new(w + 12.0, 18.0));
-                ui.painter()
-                    .rect_filled(tab, CornerRadius::same(3), Color32::from_black_alpha(170));
-                ui.painter().text(
-                    Pos2::new(tab.left() + 6.0, y),
-                    Align2::LEFT_CENTER,
-                    name,
-                    font,
-                    theme::on_scrim(),
-                );
-            }
         }
         CompareMode::Overlay => {
             let tex_a = big.get(ctx, &cmp.a);
@@ -3083,31 +3490,6 @@ fn draw_compare(
                 let alpha = cmp.opacity as f32 / 100.0;
                 draw_fit_alpha(ui, canvas, tb, *zoom_a, *pan_a, alpha);
             }
-            let caption = format!(
-                "{} + {} ({}%)",
-                file_label(&cmp.a),
-                file_label(&cmp.b),
-                cmp.opacity
-            );
-            let font = FontId::proportional(10.5);
-            let w = ui
-                .painter()
-                .layout_no_wrap(caption.clone(), font.clone(), theme::text())
-                .size()
-                .x;
-            let tab = Rect::from_min_size(
-                Pos2::new(canvas.left() + 10.0, canvas.top() + 6.0),
-                Vec2::new(w + 12.0, 18.0),
-            );
-            ui.painter()
-                .rect_filled(tab, CornerRadius::same(3), Color32::from_black_alpha(170));
-            ui.painter().text(
-                Pos2::new(tab.left() + 6.0, tab.center().y),
-                Align2::LEFT_CENTER,
-                caption,
-                font,
-                theme::on_scrim(),
-            );
         }
     }
 }

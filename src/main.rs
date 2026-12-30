@@ -749,9 +749,13 @@ pub struct App {
     /// The size, place and monitor seen at the last check, so the check only runs
     /// when the window manager has actually changed something.
     pub fit_seen: (Option<Vec2>, Option<Pos2>, Option<Vec2>),
-    /// Added feature: the picture viewer, when one is open, and the loader that
-    /// feeds it full-size pictures.
-    pub viewer: Option<gallery::Viewer>,
+    /// Added feature: the open picture viewer windows — each one a floating
+    /// window of its own, the front one (the end of the list) owning the
+    /// keyboard — and the loader that feeds them full-size pictures.
+    pub viewers: Vec<gallery::Viewer>,
+    /// Id given to the next viewer window, so every window's egui area and
+    /// resize handles are distinct.
+    pub next_viewer_id: u64,
     pub big: gallery::BigCache,
     /// A picture asked for on the command line, opened on the first frame.
     pub pending_viewer: Option<(PathBuf, bool)>,
@@ -1227,7 +1231,8 @@ impl App {
                 path: p,
                 requested: false,
             }),
-            viewer: None,
+            viewers: Vec::new(),
+            next_viewer_id: 1,
             big: gallery::BigCache::new(),
             pending_viewer: start_viewer,
             pending_trash_demo: None,
@@ -4910,7 +4915,7 @@ inside={} focused={}",
                 }
                 Request::Toast(msg) => {
                     if let Some(partner) = msg.strip_prefix("__compare__") {
-                        if let Some(viewer) = self.viewer.as_mut() {
+                        if let Some(viewer) = self.viewers.last_mut() {
                             if viewer.start_compare() {
                                 if let Some(cmp) = viewer.compare.as_mut() {
                                     cmp.b = PathBuf::from(partner);
@@ -5710,12 +5715,9 @@ inside={} focused={}",
     // -----------------------------------------------------------------------
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        // The picture viewer is a layer of its own: while it is open it owns the
-        // keyboard, so no file-manager shortcut can fire behind it.
-        if self.viewer.is_some() {
-            self.viewer_keys(ctx);
-            return;
-        }
+        // The picture viewer windows are real windows of their own now: each
+        // takes its own keys in its own viewport, so this window keeps its
+        // shortcuts while they are open.
         // `--pick`: a dialog answers a handful of keys of its own and nothing
         // this file window binds. Returned here rather than filtered lower down
         // so a stray shortcut cannot reach a file.
@@ -6312,32 +6314,8 @@ inside={} focused={}",
                 }
             }
         });
-        let path = self.shot.as_ref().unwrap().path.clone();
         if let Some(img) = image {
-            let [w, h] = img.size;
-            let mut rgba = Vec::with_capacity(w * h * 4);
-            for px in &img.pixels {
-                rgba.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
-            }
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let ok = match image::save_buffer(&path, &rgba, w as u32, h as u32, image::ColorType::Rgba8) {
-                Ok(()) => {
-                    eprintln!("screenshot saved to {}", path.display());
-                    true
-                }
-                Err(e) => {
-                    eprintln!("screenshot failed: {}", e);
-                    false
-                }
-            };
-            // Leave at once. Asking the viewport to close usually ends the run,
-            // but the window manager may never answer when the window was never
-            // given focus; a captured picture must always end the process so the
-            // caller is not left waiting on it.
-            let _ = ctx;
-            std::process::exit(if ok { 0 } else { 1 });
+            self.save_shot(&img);
         }
         let requested = self.shot.as_ref().unwrap().requested;
         if !requested && self.frames >= self.shot_frames {
@@ -6346,6 +6324,35 @@ inside={} focused={}",
                 shot.requested = true;
             }
         }
+    }
+
+    /// Save a captured frame to the `--screenshot` path and leave at once.
+    /// Asking the viewport to close usually ends the run, but the window manager
+    /// may never answer when the window was never given focus; a captured
+    /// picture must always end the process so the caller is not left waiting.
+    fn save_shot(&mut self, img: &egui::ColorImage) {
+        let Some(path) = self.shot.as_ref().map(|s| s.path.clone()) else {
+            return;
+        };
+        let [w, h] = img.size;
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for px in &img.pixels {
+            rgba.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let ok = match image::save_buffer(&path, &rgba, w as u32, h as u32, image::ColorType::Rgba8) {
+            Ok(()) => {
+                eprintln!("screenshot saved to {}", path.display());
+                true
+            }
+            Err(e) => {
+                eprintln!("screenshot failed: {}", e);
+                false
+            }
+        };
+        std::process::exit(if ok { 0 } else { 1 });
     }
 }
 
@@ -6433,7 +6440,7 @@ impl eframe::App for App {
             if path.is_file() {
                 self.open_viewer(&path, play);
                 if self.open_details_at_start {
-                    if let Some(v) = self.viewer.as_mut() {
+                    if let Some(v) = self.viewers.last_mut() {
                         v.show_info = true;
                     }
                 }
@@ -6445,7 +6452,7 @@ impl eframe::App for App {
         // instead of dropping it on the first frame; then it is applied once.
         if let Some(mode) = self.pending_compare {
             let mut applied = false;
-            if let Some(viewer) = self.viewer.as_mut() {
+            if let Some(viewer) = self.viewers.last_mut() {
                 if viewer.items.len() >= 2 && viewer.start_compare() {
                     if let Some(cmp) = viewer.compare.as_mut() {
                         cmp.mode = mode;
@@ -6453,7 +6460,7 @@ impl eframe::App for App {
                     applied = true;
                 }
             }
-            if applied || self.viewer.is_none() || self.frames > 240 {
+            if applied || self.viewers.is_empty() || self.frames > 240 {
                 self.pending_compare = None;
             }
         }

@@ -170,8 +170,10 @@ These do not exist in the original and are labelled as additions in the UI:
     the list, thumbnail size 50..400 px, rounded corners, hide-names and
     show-dimensions switches. Values read from the person's image browser; see
     the section at the end of this sheet.
-11. Full-window picture viewer with zoom, pan and a Prompt panel that reads the
-    generation settings out of the picture file.
+11. Picture viewer window with zoom, pan and a Prompt panel that reads the
+    generation settings out of the picture file. It opens as a separate top-level
+    window (moved to another monitor, resized and tiled by the window manager),
+    and several pictures can be open at once, one window each.
 12. Full-screen slideshow with an interval in seconds and a 300 ms cross-fade,
     both changeable while it plays.
 13. Side-by-side picture comparison, with the browser's three modes (side,
@@ -1620,6 +1622,43 @@ This is the second batch of additions: a wall of picture cards inside the file
 manager, a full-window viewer that reads a generated picture's prompt out of the
 file, a full-screen slideshow with a switchable fade, and a side-by-side picture
 comparison.
+
+**The viewer window (asked for by the person: *"moving the window around; open
+multiple images and line the windows next to each other manually; drag the view
+out of the main window to my other screen"*).** Each open viewer is an immediate
+egui viewport — a top-level window with the window manager's own frame — so it
+moves between monitors and tiles like any other window; the title bar names the
+picture on screen. Several viewers can be open at once (the second cascades
++30 px from the first, `gallery::default_viewer_rect`); opening a picture that
+is already on show raises its window instead of opening a second copy; Esc or
+the window's close button closes that window only. Keys go to the viewer window
+that has focus (each viewport gets its own input), and the main file window keeps
+its shortcuts while viewers are open. **The zoom read-out is the real scale on
+screen** (`gallery::shown_percent`: the size drawn as a share of the picture's
+own pixels, fit included), not the zoom step: a 1600×900 picture fitted into an
+800×450 pane reads 50 %, and its 2× upscale (3200×1800) in the same pane reads
+25 %, so two windows showing the same content at the same size never both read
+100 %. Compare mode reads the same way per pane (Side: half the canvas each;
+Split/Overlay: the whole canvas). **+ and − step the real scale by one
+percentage point** (`ZOOM_POINT_STEP` = 0.01, `Viewer::zoom_by_points`): the
+buttons and the +/− keys add or subtract 1 % of the picture's own pixels from
+the displayed scale, converted to the fit-relative zoom (clamped to
+`ZOOM_MIN..ZOOM_MAX`), so 50 % fitted → 51 % → 52 %; the wheel keeps its
+1.1× / 0.9× leaps. **The scale is device pixels**: `shown_percent` and
+`Viewer::zoom_by_points` multiply the pane/source fit by
+`ctx.pixels_per_point()` (`Viewer::last_ppp`), so 100 % is one picture pixel per
+screen pixel — on a 200 % desktop the same fitted size reads twice what it did
+before — and **key 1** (`Viewer::zoom_to_actual`) sets zoom so the drawn size is
+exactly the picture's own pixel count; **0** still resets to Fit. **The top bar wraps when the window is
+narrow** (`VIEWER_TOP_WRAP_W` = 760 px, `viewer_top_height`): below that width
+the bar becomes two rows — the close button, file name (elided to the room left)
+and counter on the first, the controls on the second — and each row is centred in
+the window as a group. Widths are measured from the previous frame and kept in
+`Viewer::top_row_w` / `bottom_row_w`; a width change requests one repaint to
+re-centre. The bottom row is centred the same way when no comparison is open
+(with Compare on it keeps the left/right split so the compare controls have the
+right edge). The canvas starts below the taller bar. `--screenshot --viewer` captures the main
+window only; immediate viewports do not receive the screenshot event.
 
 None of these exist in the original. Checked, not assumed: the string table of
 `/usr/bin/dolphin` and of `libdolphinprivate.so.6` has no "slideshow", no

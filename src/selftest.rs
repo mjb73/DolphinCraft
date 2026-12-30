@@ -4254,6 +4254,172 @@ pub fn run() -> i32 {
         })(),
     );
 
+    // The viewer is a window of its own now: a real top-level window the window
+    // manager moves and resizes (and can carry to another monitor), several open
+    // at once. Prove the geometry rules the viewports are created with: a fresh
+    // window is a floating size inside the screen (not the whole screen), a
+    // second one is cascaded so it does not land exactly on the first, and a
+    // remembered place is kept reachable on screen.
+    r.check(
+        "the picture viewer window opens floating, cascaded and beside the first one",
+        (|| -> Result<String, String> {
+            use crate::gallery::{
+                clamp_viewer_rect, default_viewer_rect, Viewer, VIEWER_MIN_H, VIEWER_MIN_W,
+            };
+            use eframe::egui;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+            let first = default_viewer_rect(screen, 0);
+            let second = default_viewer_rect(screen, 1);
+            if first.width() >= screen.width() || first.height() >= screen.height() {
+                return Err(format!(
+                    "a fresh viewer fills the screen ({}x{} in {}x{}) instead of floating",
+                    first.width(),
+                    first.height(),
+                    screen.width(),
+                    screen.height()
+                ));
+            }
+            if !screen.contains_rect(first) {
+                return Err("a fresh viewer window is not inside the screen".into());
+            }
+            if first == second || second.left() <= first.left() || second.top() <= first.top() {
+                return Err("a second viewer opens exactly over the first".into());
+            }
+            // A place remembered off-screen is brought back so its bar is reachable.
+            let far = clamp_viewer_rect(
+                egui::Rect::from_min_size(egui::pos2(-5000.0, -5000.0), egui::vec2(600.0, 400.0)),
+                screen,
+            );
+            if far.top() < screen.top() - 0.01 || far.right() < screen.left() + 80.0 - 0.01 {
+                return Err(format!("an off-screen window was left at {far:?}"));
+            }
+            // Nor smaller than the viewport's own minimum.
+            let tiny = clamp_viewer_rect(
+                egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(10.0, 10.0)),
+                screen,
+            );
+            if (tiny.width() - VIEWER_MIN_W).abs() > 0.01 || (tiny.height() - VIEWER_MIN_H).abs() > 0.01
+            {
+                return Err(format!("a window below the minimum stayed at {tiny:?}"));
+            }
+            // The window's title names the picture on screen.
+            let v = Viewer::new(
+                std::path::PathBuf::from("/tmp"),
+                vec![std::path::PathBuf::from("/tmp/landscape.png")],
+                0,
+                false,
+            );
+            if !v.window_title().contains("landscape.png") || !v.window_title().contains("DolphinCraft")
+            {
+                return Err(format!("the viewer window title reads {:?}", v.window_title()));
+            }
+            Ok(format!(
+                "first {:.0}x{:.0}, second at +{:.0},+{:.0}, title {:?}",
+                first.width(),
+                first.height(),
+                second.left() - first.left(),
+                second.top() - first.top(),
+                v.window_title()
+            ))
+        })(),
+    );
+
+    // The zoom read-out is the real scale on screen, not the zoom step: two
+    // windows lined up showing the same content at the same size must not both
+    // read 100 % when one picture is a 2x upscale of the other.
+    // The + and − buttons and keys move the real scale by one percentage point,
+    // so a specific value can be reached; the wheel keeps the bigger leaps.
+    r.check(
+        "the zoom buttons step the real scale by one percentage point",
+        (|| -> Result<String, String> {
+            use crate::gallery::{shown_percent, Viewer};
+            use eframe::egui::vec2;
+            let mut v = Viewer::new(
+                std::path::PathBuf::from("/tmp"),
+                vec![std::path::PathBuf::from("/tmp/a.png")],
+                0,
+                false,
+            );
+            v.last_pane = vec2(800.0, 450.0);
+            v.last_src = [1600, 900];
+            v.zoom_by_points(1.0);
+            let p1 = shown_percent([1600, 900], v.last_pane, v.zoom, v.fit, v.last_ppp);
+            v.zoom_by_points(1.0);
+            let p2 = shown_percent([1600, 900], v.last_pane, v.zoom, v.fit, v.last_ppp);
+            v.zoom_by_points(-1.0);
+            let p3 = shown_percent([1600, 900], v.last_pane, v.zoom, v.fit, v.last_ppp);
+            if p1 != 51 || p2 != 52 || p3 != 51 {
+                return Err(format!(
+                    "starting fitted at 50%, clicking + gave {p1}%, then {p2}%, minus gave {p3}%"
+                ));
+            }
+            Ok(format!("fitted 50% → {p1}% → {p2}% → {p3}%"))
+        })(),
+    );
+
+    // On a 200 % display a point is two device pixels, so a picture drawn at
+    // one point per source pixel is twice its own pixels on screen: the read-out
+    // counts device pixels, so 100 % is the image at its own size on any scale.
+    r.check(
+        "the zoom read-out accounts for the display scale factor (200 % = 2 points per pixel)",
+        (|| -> Result<String, String> {
+            use crate::gallery::shown_percent;
+            use eframe::egui::vec2;
+            let pane = vec2(800.0, 450.0);
+            let at1 = shown_percent([1600, 900], pane, 1.0, true, 1.0);
+            let at2 = shown_percent([1600, 900], pane, 1.0, true, 2.0);
+            if at1 != 50 || at2 != 100 {
+                return Err(format!(
+                    "fitted 1600x900 in an 800x450 pane: 100 % display read {at1} %, 200 % display read {at2} %"
+                ));
+            }
+            // key 1 lands on 100 % actual pixels at either scale factor
+            use crate::gallery::Viewer;
+            use eframe::egui::Vec2;
+            let mut v = Viewer::new(
+                std::path::PathBuf::from("/tmp"),
+                vec![std::path::PathBuf::from("/tmp/a.png")],
+                0,
+                false,
+            );
+            v.last_pane = pane;
+            v.last_src = [1600, 900];
+            v.last_ppp = 2.0;
+            v.zoom_to_actual();
+            let actual = shown_percent([1600, 900], v.last_pane, v.zoom, v.fit, 2.0);
+            if actual != 100 || v.fit {
+                return Err(format!("key 1 at 200 % gave {actual} % (fit={})", v.fit));
+            }
+            let _ = Vec2::ZERO;
+            Ok(format!("100 % display {at1} %, 200 % display {at2} %, key 1 at 200 %: {actual} %"))
+        })(),
+    );
+
+    r.check(
+        "the zoom read-out is the scale on screen, so a 2x upscale reads half the percentage",
+        (|| -> Result<String, String> {
+            use crate::gallery::shown_percent;
+            use eframe::egui::vec2;
+            let pane = vec2(800.0, 450.0);
+            let small = shown_percent([1600, 900], pane, 1.0, true, 1.0);
+            let big = shown_percent([3200, 1800], pane, 1.0, true, 1.0);
+            if small != 50 || big != 25 {
+                return Err(format!(
+                    "a fitted 1600x900 and its 2x upscale read {small}% and {big}% instead of 50% and 25%"
+                ));
+            }
+            if !(small > big) {
+                return Err("the upscale does not read a smaller percentage".into());
+            }
+            // Zoomed past fit counts the step on top of the fit scale.
+            let zoomed = shown_percent([1600, 900], pane, 2.0, false, 1.0);
+            if zoomed != 100 {
+                return Err(format!("1600x900 zoomed 2x past a 50% fit read {zoomed}% instead of 100%"));
+            }
+            Ok(format!("fitted {small}% vs 2x upscale {big}%, zoomed {zoomed}%"))
+        })(),
+    );
+
     r.check(
         "the prompt text can be dragged over and copied with Ctrl+C",
         (|| {

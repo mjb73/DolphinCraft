@@ -1410,6 +1410,54 @@
       "source": "app/src/gallery.rs: bar_button(\"info\"), Key::I, Key::P (P opens the panel, then folds the prompt inside it)"
     },
     {
+      "name": "picture viewer window",
+      "group": "picture viewer",
+      "value": "one separate top-level window per open picture (egui immediate viewport), with the window manager's own frame so it can be moved to another monitor, resized and tiled; default size 78 % x 80 % of the main window's screen (max 1200 x 900), minimum 420 x 300",
+      "source": "the person's request (2026-12-30): \"moving the window around; open multiple images and line the windows next to each other manually\"; app/src/gallery.rs viewer_ui, default_viewer_rect"
+    },
+    {
+      "name": "viewer zoom read-out",
+      "group": "picture viewer",
+      "value": "the real scale on screen: displayed size as a percentage of the picture's own pixels (fit included), so a fitted 1600x900 and its 2x upscale in the same pane read 50% and 25%; compare reads per pane (Side halves the canvas, Split/Overlay use all of it)",
+      "source": "the person's report (2026-12-30): \"one of which is 2x upscale of the other and line them up so they are both the same size on the screen, the scale at the top still reads 100% for both which cannot be true\"; app/src/gallery.rs shown_percent, used by the top-bar read-out"
+    },
+    {
+      "name": "viewer top bar wrap width",
+      "group": "picture viewer",
+      "value": "760 px: below it the bar becomes two rows (name and counter first, controls second) instead of overlapping; bar height 46 px one row, 92 px two",
+      "source": "the person's report (2026-12-30): \"if I reduce the window width to match the photo, the information above the picture overlaps, it should wrap onto a 2nd line\"; app/src/gallery.rs VIEWER_TOP_WRAP_W, viewer_top_height, viewer_ui"
+    },
+    {
+      "name": "viewer zoom button step",
+      "group": "picture viewer",
+      "value": "one percentage point of the picture's own pixels per click of + or − (50% fitted -> 51% -> 52%); the wheel keeps the 1.1x / 0.9x leaps",
+      "source": "the person's request (2026-12-30): \"+ and - make it jump in increments more than 1 - let's make it so they make a jump of + and - 1\"; app/src/gallery.rs ZOOM_POINT_STEP, Viewer::zoom_by_points"
+    },
+    {
+      "name": "viewer bar rows centred",
+      "group": "picture viewer",
+      "value": "in the two-row (narrow) state every row is centred as a group: top row 1 (close, name, counter), top row 2 (controls), bottom row (Previous/Next, caption); compare mode keeps the bottom left/right split",
+      "source": "the person's request (2026-12-30): \"3 rows of text 2 above and 1 below the image. Can you centre justify each row\"; app/src/gallery.rs Viewer::top_row_w/bottom_row_w, viewer_ui"
+    },
+    {
+      "name": "viewer zoom read-out in device pixels",
+      "group": "picture viewer",
+      "value": "shown percent and +/-1% steps multiply by pixels_per_point, so 100% = one picture pixel per screen pixel on any display scale (200% desktop previously read half); key 1 jumps to 100% actual size, 0 = fit",
+      "source": "the person's question (2026-12-30): \"my main 4k monitor set to 200%, so when the picture viewer says 50% it is really 100% correct? account for this so that 100% actually refers to the image without any zoom\"; app/src/gallery.rs shown_percent(ppp), Viewer::last_ppp, Viewer::zoom_to_actual"
+    },
+    {
+      "name": "compare names live in the bar",
+      "group": "picture viewer",
+      "value": "Side, Split and Overlay draw no filename text over the photographs; the pair's names are elided into the bottom bar as 'A ↔ B' in compare mode (dimensions caption returns when compare closes)",
+      "source": "the person's report (2026-12-30): \"the split viewer in dolphin craft is not as good as the split viewer in the upscale app - I don't like these labels floating in the image\"; app/src/gallery.rs draw_compare, bottom bar macro"
+    },
+    {
+      "name": "open viewers at once",
+      "group": "picture viewer",
+      "value": "any number; each further window cascades +30 px from the first, opening a picture already on show raises that window, Esc or the window's close button closes that window only, keys go to the focused viewer window",
+      "source": "app/src/gallery.rs App::open_viewer, viewer_ui; Viewer::handle_keys"
+    },
+    {
       "name": "details panel state when paging",
       "group": "picture viewer",
       "value": "kept as the person left it",

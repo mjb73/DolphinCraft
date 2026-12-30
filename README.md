@@ -37,7 +37,7 @@ curl -fsSL https://raw.githubusercontent.com/mjb73/DolphinCraft/main/install.sh 
 
 `install.sh` needs no root: it unpacks the release into `~/.local/bin/dolphincraft`, writes
 `~/.local/share/applications/dolphincraft.desktop` with an absolute path, and refreshes the
-release. Set `PREFIX` to install elsewhere, or `DOLPHINCRAFT_VERSION=v0.1.10` to pin a
+release. Set `PREFIX` to install elsewhere, or `DOLPHINCRAFT_VERSION=v0.1.11` to pin a
 release.
 
 The tarballs are built on Debian 12 on purpose, so the binary asks for glibc 2.35 — Debian 12,
@@ -58,7 +58,7 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
   it keeps them.
 - **Tabs**, one per browsing session, in the window's own title row across the very
   top — the tab strip *is* the title bar, so there is one line where there used to be
-  two: the window's name and its release (`DolphinCraft 0.1.10`) sit at its left end,
+  two: the window's name and its release (`DolphinCraft 0.1.11`) sit at its left end,
   before the first tab; drag the bar to move the window, double-click its empty
   space to maximize, and the
   minimize/maximize/close buttons sit at its right end (the toolbar below it belongs
@@ -181,7 +181,28 @@ Ubuntu 22.04+, Mint 21+, Fedora 36+ and newer. A Wayland or X11 session plus an 
   card's own caption with the part before the extension picked out, so typing a
   new name into `square.jpg` gives `sunset.jpg` and never a file with no
   extension at all.
-- **Picture viewer and slideshow**: open a picture and page through the folder,
+- **Picture viewer and slideshow**: the viewer opens as a window of its own — a
+  real top-level window, so it can be dragged to another monitor, resized and
+  tiled by the window manager — and any number of pictures can be open at once,
+  each in its own window, so two can be lined up side by side by hand. Opening
+  a picture that is already on show brings that window to the front instead of
+  duplicating it. The zoom read-out in the bar is the **real scale on screen** —
+  the size drawn as a share of the picture's own pixels — so a fitted picture
+  and a 2× upscale of it lined up the same size read different percentages
+  (half, for the upscale), and resizing a window updates the figure. The **+**
+  and **−** buttons (and keys) move that real scale by **one percentage point**
+  per click — 50 % to 51 %, not a 25 % leap — so a specific value is easy to
+  reach; the wheel still makes the bigger jumps. The percentage is in real
+  screen pixels, not scaled window points: on a display set to 200 % a picture
+  drawn at one point per source pixel is twice its own size on screen and reads
+  **100 %** only when each picture pixel is one screen pixel. Key **1** jumps
+  straight to that 100 % (actual size); **0** still fits it to the window. When the
+  window is made narrow (under 760 px) the bar wraps onto a second line — the
+  file name and counter keep the first, the buttons move below — instead of the
+  information overlapping. In that two-row state each row is centred in the
+  window: the name row, the controls row, and the bottom Previous / Next and
+  dimensions row. Open a
+  picture and page through the folder,
   zoom, and read the generation prompt, negative prompt, steps, sampler, CFG
   scale, seed, size, model and denoising strength straight out of the file
   (PNG text chunk or JPEG comment). The prompt can be selected with the mouse —
@@ -602,8 +623,12 @@ marked as estimated, and the reason is written next to it.
 
 ## Backup
 
-**Last backup:** 2026-12-28 12:28 (hourly) · 2026-12-12 14:15 (GitHub)
+**Last backup:** 2026-12-30 09:33 (hourly) · 2026-12-12 14:15 (GitHub)
 
 - Mirrored off-machine hourly by Backup Sync to `mjb_server@oldmacmini:/home/mjb_server/backups/craft-anything/dolphin/app/` — Rust `target/`, `node_modules/`, `.git`, caches and logs excluded, so the copy is the source alone
 - Source tree `~/Documents/Craft Anything/dolphin/app`
 - Code is also in the GitHub repo `mjb73/DolphinCraft`, last pushed 2026-12-12 14:15
+
+Compare mode keeps the two pictures clean: the names of the pair are shown in the
+bottom bar (`A ↔ B`), never floating over the photographs, in Side, Split and
+Overlay alike.
